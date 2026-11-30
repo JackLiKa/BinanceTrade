@@ -38,6 +38,7 @@ from ..strategy.grid import GridParams
 from .config import LiveConfig, Settings
 from .auto_live import AutoLive, AutoLiveConfig
 from .pairs_paper import PairPaper, PairPaperConfig
+from .pairs_portfolio import PairsPortfolio, PortfolioConfig
 from .binance_node import BinanceNodeClient, BinanceNodeError
 from .jobs import JobQueue
 from .live import LiveMarket
@@ -1328,6 +1329,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     pair_paper = (
         PairPaper(node_client, list(settings.pair_symbols)) if node_client is not None else None
     )
+    pair_portfolio = (
+        PairsPortfolio(node_client, list(settings.pair_symbols)) if node_client is not None else None
+    )
 
     def node_or_503() -> BinanceNodeClient:
         if node_client is None:
@@ -1342,6 +1346,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return fn()
         except BinanceNodeError as exc:
             raise HTTPException(status_code=502, detail=f"执行节点错误: {exc.msg}") from exc
+
+    @app.get("/api/pairs/portfolio/status", dependencies=guarded)
+    async def portfolio_status() -> dict[str, Any]:
+        if pair_portfolio is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        return await asyncio.to_thread(pair_portfolio.snapshot)
+
+    @app.get("/api/pairs/portfolio/scan", dependencies=guarded)
+    async def portfolio_scan() -> dict[str, Any]:
+        if pair_portfolio is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        try:
+            rows = await asyncio.to_thread(pair_portfolio.scan)
+            return {"ok": True, "selected": rows, "count": len(rows)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/pairs/portfolio/start", dependencies=guarded)
+    async def portfolio_start(payload: dict[str, Any]) -> dict[str, Any]:
+        if pair_portfolio is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        try:
+            config = PortfolioConfig(
+                capital=float(payload.get("capital", 1000)),
+                max_pairs=int(payload.get("max_pairs", 6)),
+                per_sector=int(payload.get("per_sector", 2)),
+                min_days=int(payload.get("min_days", 100)),
+                min_corr=float(payload.get("min_corr", 0.7)),
+                coint_p_max=float(payload.get("coint_p_max", 0.05)),
+                lookback=int(payload.get("lookback", 20)),
+                entry_z=float(payload.get("entry_z", 2.0)),
+                exit_z=float(payload.get("exit_z", 0.0)),
+                stop_z=float(payload.get("stop_z", 4.0)),
+                max_hold_days=int(payload.get("max_hold_days", 30)),
+                fee_bps=float(payload.get("fee_bps", 2.0)),
+                poll_seconds=float(payload.get("poll_seconds", 10.0)),
+            )
+            return await asyncio.to_thread(pair_portfolio.start, config)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/pairs/portfolio/stop", dependencies=guarded)
+    async def portfolio_stop() -> dict[str, Any]:
+        if pair_portfolio is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        return await asyncio.to_thread(pair_portfolio.stop)
 
     @app.get("/api/pairs/status", dependencies=guarded)
     async def pairs_status() -> dict[str, Any]:

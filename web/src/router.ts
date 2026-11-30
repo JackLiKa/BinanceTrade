@@ -12,6 +12,7 @@ export const ROUTES = [
   'binance-api',
   'auto-live',
   'pairs',
+  'pairs-portfolio',
   'orders',
   'positions',
   'risk',

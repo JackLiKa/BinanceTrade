@@ -13,6 +13,7 @@ import { Binance } from './pages/Binance'
 import { BinanceApi } from './pages/BinanceApi'
 import { AutoLivePage } from './pages/AutoLive'
 import { PairsPage } from './pages/Pairs'
+import { PairsPortfolioPage } from './pages/PairsPortfolio'
 import { Orders } from './pages/Orders'
 import { Positions } from './pages/Positions'
 import { Risk } from './pages/Risk'
@@ -62,6 +63,8 @@ function Shell() {
       <AutoLivePage />
     ) : route === 'pairs' ? (
       <PairsPage />
+    ) : route === 'pairs-portfolio' ? (
+      <PairsPortfolioPage />
     ) : route === 'orders' ? (
       <Orders />
     ) : route === 'positions' ? (

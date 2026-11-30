@@ -1019,6 +1019,10 @@ export const api = {
   binanceHealth: () =>
     request<{ ok: boolean; node_url: string; health: BinanceNodeHealth }>('/api/binance/health'),
 
+  portfolioStatus: () => request<Record<string, unknown>>('/api/pairs/portfolio/status'),
+  portfolioScan: () => request<Record<string, unknown>>('/api/pairs/portfolio/scan'),
+  portfolioStart: (body: Record<string, unknown>) => request<Record<string, unknown>>('/api/pairs/portfolio/start', json(body)),
+  portfolioStop: () => request<Record<string, unknown>>('/api/pairs/portfolio/stop', { method: 'POST' }),
   pairsStatus: () => request<Record<string, unknown>>('/api/pairs/status'),
   pairsScan: () => request<Record<string, unknown>>('/api/pairs/scan'),
   pairsStart: (body: Record<string, unknown>) => request<Record<string, unknown>>('/api/pairs/start', json(body)),

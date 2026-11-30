@@ -35,7 +35,7 @@ SECTORS: dict[str, str] = {
     "SHOPUSDT": "电商软件", "ACNUSDT": "IT服务", "BABAUSDT": "中概电商", "PDDUSDT": "中概电商",
     "MELIUSDT": "拉美电商", "NUUSDT": "拉美金融", "SONYUSDT": "消费电子娱乐",
     # finance
-    "JPMUSDT": "银行", "BACUSDT": "银行", "GSUSDT": "投行", "MSUSDT": "投行",
+    "JPMUSDT": "银行", "BACUSDT": "银行", "GSUSDT": "银行", "MSUSDT": "银行",
     "BRKBUSDT": "综合金融", "VUSDT": "支付", "PYPLUSDT": "支付", "SOFIUSDT": "金融科技",
     "HOODUSDT": "券商", "IBKRUSDT": "券商", "COINUSDT": "加密金融", "MSTRUSDT": "加密金融",
     # energy / materials / commodities
