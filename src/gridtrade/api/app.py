@@ -37,6 +37,7 @@ from ..research.runner import ResearchParams
 from ..strategy.grid import GridParams
 from .config import LiveConfig, Settings
 from .auto_live import AutoLive, AutoLiveConfig
+from .pairs_paper import PairPaper, PairPaperConfig
 from .binance_node import BinanceNodeClient, BinanceNodeError
 from .jobs import JobQueue
 from .live import LiveMarket
@@ -1324,6 +1325,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         BinanceNodeClient(settings.binance_node_url) if settings.binance_node_url else None
     )
     auto_live = AutoLive(node_client) if node_client is not None else None
+    pair_paper = (
+        PairPaper(node_client, list(settings.paper.symbols)) if node_client is not None else None
+    )
 
     def node_or_503() -> BinanceNodeClient:
         if node_client is None:
@@ -1338,6 +1342,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return fn()
         except BinanceNodeError as exc:
             raise HTTPException(status_code=502, detail=f"执行节点错误: {exc.msg}") from exc
+
+    @app.get("/api/pairs/status", dependencies=guarded)
+    async def pairs_status() -> dict[str, Any]:
+        if pair_paper is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        return await asyncio.to_thread(pair_paper.snapshot)
+
+    @app.get("/api/pairs/scan", dependencies=guarded)
+    async def pairs_scan() -> dict[str, Any]:
+        if pair_paper is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        return await asyncio.to_thread(pair_paper.scan)
+
+    @app.post("/api/pairs/start", dependencies=guarded)
+    async def pairs_start(payload: dict[str, Any]) -> dict[str, Any]:
+        if pair_paper is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        try:
+            config = PairPaperConfig(
+                symbol_a=str(payload.get("symbol_a", "GOOGLUSDT")).upper(),
+                symbol_b=str(payload.get("symbol_b", "SPCXUSDT")).upper(),
+                capital=float(payload.get("capital", 1000)),
+                interval=str(payload.get("interval", "1m")),
+                lookback=int(payload.get("lookback", 120)),
+                entry_z=float(payload.get("entry_z", 2.0)),
+                exit_z=float(payload.get("exit_z", 0.0)),
+                stop_z=float(payload.get("stop_z", 4.0)),
+                max_hold=int(payload.get("max_hold", 240)),
+                min_corr=float(payload.get("min_corr", 0.7)),
+                allow_weak_pair=bool(payload.get("allow_weak_pair", False)),
+                fee_bps=float(payload.get("fee_bps", 2.0)),
+                poll_seconds=float(payload.get("poll_seconds", 5.0)),
+            )
+            return await asyncio.to_thread(pair_paper.start, config)
+        except (ValueError, BinanceNodeError) as exc:
+            raise HTTPException(status_code=400, detail=getattr(exc, "msg", str(exc))) from exc
+
+    @app.post("/api/pairs/stop", dependencies=guarded)
+    async def pairs_stop() -> dict[str, Any]:
+        if pair_paper is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        return await asyncio.to_thread(pair_paper.stop)
 
     @app.get("/api/auto-live", dependencies=guarded)
     async def auto_live_status() -> dict[str, Any]:

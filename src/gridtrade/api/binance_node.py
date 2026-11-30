@@ -144,6 +144,12 @@ class BinanceNodeClient:
     def snapshot(self, symbol: str) -> dict[str, Any]:
         return self._get("/market/snapshot", {"symbol": symbol.upper()})
 
+    def candles(self, symbol: str, interval: str = "1h", limit: int = 500) -> dict[str, Any]:
+        return self._get(
+            "/market/candles",
+            {"symbol": symbol.upper(), "interval": interval, "limit": limit},
+        )
+
     def contract(self, symbol: str) -> dict[str, Any]:
         return self._get("/market/contract", {"symbol": symbol.upper()})
 
