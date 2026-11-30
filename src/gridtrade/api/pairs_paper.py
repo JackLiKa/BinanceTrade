@@ -111,6 +111,8 @@ class PairPaper:
         self._hold_days = 0
         self._daily_date = None
         self._last_trade_side = 0
+        self._scan_cache: dict[str, Any] | None = None
+        self._scan_cache_at = 0.0
 
     # -- data ------------------------------------------------------------
     def _candles(self, symbol: str, interval: str | None = None) -> pd.Series:
@@ -136,6 +138,8 @@ class PairPaper:
 
     # -- scan/control ----------------------------------------------------
     def scan(self, interval: str = "1d") -> dict[str, Any]:
+        if self._scan_cache is not None and time.time() - self._scan_cache_at < 300:
+            return self._scan_cache
         panels: dict[str, pd.Series] = {}
         skipped: list[str] = []
         for symbol in self.symbols:
@@ -155,7 +159,7 @@ class PairPaper:
             row["sector_a"] = sector_a
             row["sector_b"] = sector_b
             row["same_sector"] = sector_a == sector_b
-        return {
+        result = {
             "ok": True,
             "pairs": pairs,
             "min_corr": self.config.min_corr,
@@ -164,6 +168,9 @@ class PairPaper:
             "interval": interval,
             "skipped": skipped,
         }
+        self._scan_cache = result
+        self._scan_cache_at = time.time()
+        return result
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

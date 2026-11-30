@@ -77,6 +77,10 @@ class PairsPortfolio:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._scan_cache: list[dict[str, Any]] | None = None
+        self._scan_cache_at = 0.0
+        self._scan_key: tuple[Any, ...] | None = None
+        self._panel_cache: pd.DataFrame | None = None
 
     # -- data ------------------------------------------------------------
     def _candles(self, symbol: str) -> pd.Series:
@@ -108,7 +112,11 @@ class PairsPortfolio:
     # -- selection -------------------------------------------------------
     def scan(self, config: PortfolioConfig | None = None) -> list[dict[str, Any]]:
         cfg = config or self.config
+        key = (cfg.max_pairs, cfg.per_sector, cfg.min_days, cfg.min_corr, cfg.coint_p_max, cfg.capital)
+        if self._scan_cache is not None and key == self._scan_key and time.time() - self._scan_cache_at < 600:
+            return [dict(row) for row in self._scan_cache]
         panel = self._load_panel()
+        self._panel_cache = panel
         rows = scan_pairs(panel, min_corr=cfg.min_corr, coint_p_max=cfg.coint_p_max)
         selected: list[dict[str, Any]] = []
         used_sector: dict[str, int] = {}
@@ -138,6 +146,9 @@ class PairsPortfolio:
         # allocation must be recomputed after the actual selection
         for row in selected:
             row["capital"] = round(cfg.capital / len(selected), 4)
+        self._scan_cache = [dict(row) for row in selected]
+        self._scan_cache_at = time.time()
+        self._scan_key = key
         return selected
 
     def prepare(self, config: PortfolioConfig) -> dict[str, Any]:
@@ -190,7 +201,7 @@ class PairsPortfolio:
             if len(selected) > self.config.max_pairs:
                 selected = selected[: self.config.max_pairs]
             allocation = self.config.capital / len(selected)
-            panel = self._load_panel()
+            panel = self._panel_cache if self._panel_cache is not None else self._load_panel()
             self._panel = panel
             self.pairs = []
             for row in selected:
