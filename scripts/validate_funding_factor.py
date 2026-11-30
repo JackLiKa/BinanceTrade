@@ -21,23 +21,55 @@ ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "var" / "funding_factor"
 CACHE.mkdir(parents=True, exist_ok=True)
 SYMBOLS = [
+    # majors / L1
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT",
-    "AVAXUSDT", "LINKUSDT", "DOTUSDT", "DOGEUSDT", "LTCUSDT", "BCHUSDT", "TRXUSDT",
+    "AVAXUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT", "APTUSDT", "SUIUSDT",
+    "SEIUSDT", "TONUSDT", "ALGOUSDT", "EGLDUSDT", "XLMUSDT", "ETCUSDT",
+    # L2
+    "ARBUSDT", "OPUSDT", "POLUSDT", "IMXUSDT", "STRKUSDT", "ZKUSDT",
+    # DeFi / oracle / infra
+    "LINKUSDT", "DOTUSDT", "UNIUSDT", "AAVEUSDT", "MKRUSDT", "CRVUSDT",
+    "LDOUSDT", "COMPUSDT", "SNXUSDT", "SUSHIUSDT", "YFIUSDT", "GRTUSDT",
+    "FILUSDT", "ARUSDT", "RENDERUSDT", "TAOUSDT",
+    # meme
+    "DOGEUSDT", "SHIBUSDT", "PEPEUSDT", "WIFUSDT", "BONKUSDT", "FLOKIUSDT",
+    # payments
+    "LTCUSDT", "BCHUSDT",
+    # gaming / metaverse
+    "SANDUSDT", "MANAUSDT", "AXSUSDT", "GALAUSDT",
 ]
 SECTORS = {
     "BTCUSDT": "L1", "ETHUSDT": "L1", "SOLUSDT": "L1", "BNBUSDT": "L1",
-    "ADAUSDT": "L1", "AVAXUSDT": "L1", "TRXUSDT": "L1",
-    "XRPUSDT": "支付", "LTCUSDT": "支付", "BCHUSDT": "支付",
-    "LINKUSDT": "基础设施", "DOTUSDT": "基础设施", "DOGEUSDT": "Meme",
+    "XRPUSDT": "支付", "ADAUSDT": "L1", "AVAXUSDT": "L1", "TRXUSDT": "L1",
+    "ATOMUSDT": "L1", "NEARUSDT": "L1", "APTUSDT": "L1", "SUIUSDT": "L1",
+    "SEIUSDT": "L1", "TONUSDT": "L1", "ALGOUSDT": "L1", "EGLDUSDT": "L1",
+    "XLMUSDT": "支付", "ETCUSDT": "支付", "LTCUSDT": "支付", "BCHUSDT": "支付",
+    "ARBUSDT": "L2", "OPUSDT": "L2", "POLUSDT": "L2", "IMXUSDT": "L2",
+    "STRKUSDT": "L2", "ZKUSDT": "L2",
+    "LINKUSDT": "DeFi", "DOTUSDT": "DeFi", "UNIUSDT": "DeFi", "AAVEUSDT": "DeFi",
+    "MKRUSDT": "DeFi", "CRVUSDT": "DeFi", "LDOUSDT": "DeFi", "COMPUSDT": "DeFi",
+    "SNXUSDT": "DeFi", "SUSHIUSDT": "DeFi", "YFIUSDT": "DeFi", "GRTUSDT": "DeFi",
+    "FILUSDT": "基础设施", "ARUSDT": "基础设施", "RENDERUSDT": "基础设施", "TAOUSDT": "基础设施",
+    "DOGEUSDT": "Meme", "SHIBUSDT": "Meme", "PEPEUSDT": "Meme",
+    "WIFUSDT": "Meme", "BONKUSDT": "Meme", "FLOKIUSDT": "Meme",
+    "SANDUSDT": "游戏", "MANAUSDT": "游戏", "AXSUSDT": "游戏", "GALAUSDT": "游戏",
 }
 START = pd.Timestamp("2021-01-01", tz="UTC")
 
 
 def api(base: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
-    r = httpx.post(f"{base.rstrip('/')}/api/binance/gateway",
-                   headers={"Authorization": f"Bearer {token}"}, json=payload, timeout=30)
-    r.raise_for_status()
-    return r.json()
+    last: Exception | None = None
+    for attempt in range(6):
+        try:
+            r = httpx.post(f"{base.rstrip('/')}/api/binance/gateway",
+                           headers={"Authorization": f"Bearer {token}"}, json=payload, timeout=30)
+            r.raise_for_status()
+            return r.json()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            import time
+            time.sleep(2 + attempt * 2)
+    raise last or RuntimeError("gateway failed")
 
 
 def fetch_klines(base: str, token: str, symbol: str) -> pd.Series:
@@ -153,10 +185,18 @@ def main() -> None:
         raise SystemExit("set GRIDTRADE_TOKEN or --token")
     closes, funds = {}, {}
     for s in SYMBOLS:
-        closes[s] = fetch_klines(args.base, args.token, s)
-        funds[s] = fetch_funding(args.base, args.token, s)
-        print(s, len(closes[s]), len(funds[s]))
-    panel = pd.DataFrame(closes).dropna()
+        try:
+            c = fetch_klines(args.base, args.token, s)
+            f = fetch_funding(args.base, args.token, s)
+            if len(c) >= 120 and len(f) >= 60:
+                closes[s] = c
+                funds[s] = f
+            print(s, len(c), len(f))
+        except Exception as exc:  # noqa: BLE001
+            print("skip", s, str(exc)[:120])
+    panel = pd.DataFrame(closes).sort_index()
+    panel = panel.loc[panel.index >= pd.Timestamp("2021-01-01", tz="UTC")]
+    panel = panel.dropna(how="all")
     funding = pd.DataFrame(funds).reindex(panel.index).fillna(0.0)
     print("panel", panel.shape, panel.index.min().date(), panel.index.max().date())
     candidates = []
