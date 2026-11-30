@@ -29,8 +29,8 @@ fi
 OUT="$HERE/build"
 APK="$HERE/gridtrade.apk"
 KEYSTORE="$HERE/gridtrade.jks"
-VERSION_CODE="${VERSION_CODE:-7}"
-VERSION_NAME="${VERSION_NAME:-0.3.3}"
+VERSION_CODE="${VERSION_CODE:-8}"
+VERSION_NAME="${VERSION_NAME:-0.3.4}"
 
 for tool in aapt2 d8 zipalign apksigner; do
   found=""

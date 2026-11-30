@@ -66,7 +66,7 @@ export function PairsPage() {
     </div>
     {error ? <ErrorNote>{error}</ErrorNote> : null}
     <Card>
-      <CardHead title="配对扫描" hint={`4 个代币 · 相关性阈值 ${form.min_corr}；文章要求同行业强相关`} right={<Button onClick={load} loading={busy}><RefreshCw size={13} /> 刷新</Button>} />
+      <CardHead title="配对扫描" hint={`约 100 个 Binance 股票代币 · 日线扫描 ${pairs.length} 对 · 相关性阈值 ${form.min_corr}`} right={<Button onClick={load} loading={busy}><RefreshCw size={13} /> 刷新</Button>} />
       {pairs.length === 0 ? <p className="py-3 text-[12px] text-faint">暂无扫描结果</p> : <div className="grid gap-2 sm:grid-cols-2">
         {pairs.slice(0, 6).map((row) => <button key={`${row.a}-${row.b}`} type="button"
           onClick={() => setForm({ ...form, symbol_a: row.a, symbol_b: row.b })}
