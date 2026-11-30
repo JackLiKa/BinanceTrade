@@ -70,6 +70,17 @@ def fetch_klines(base: str, token: str, symbol: str, force: bool = False) -> pd.
     return frame.set_index("date").sort_index() if len(frame) else frame
 
 
+US_DIR = ROOT / "research" / "data" / "us_daily"
+
+
+def fetch_us(ticker: str) -> pd.DataFrame:
+    path = US_DIR / f"{ticker}.csv"
+    if not path.exists():
+        return pd.DataFrame()
+    frame = pd.read_csv(path, parse_dates=["date"]).set_index("date").sort_index()
+    return frame
+
+
 def fetch_funding(base: str, token: str, symbol: str) -> pd.Series:
     path = CACHE / f"{symbol}_funding.json"
     if path.exists():
@@ -227,6 +238,7 @@ def main() -> None:
     parser.add_argument("--base", default="https://gt.jacklika.com")
     parser.add_argument("--token", default=os.environ.get("GRIDTRADE_TOKEN", ""))
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--source", choices=("binance", "us"), default="binance")
     parser.add_argument("--min-days", type=int, default=120)
     parser.add_argument("--train-frac", type=float, default=0.6)
     args = parser.parse_args()
@@ -239,10 +251,13 @@ def main() -> None:
     volumes: dict[str, pd.Series] = {}
     for n, symbol in enumerate(symbols, 1):
         try:
-            frame = fetch_klines(args.base, args.token, symbol, force=args.force)
+            if args.source == "us":
+                frame = fetch_us(symbol.removesuffix("USDT"))
+            else:
+                frame = fetch_klines(args.base, args.token, symbol, force=args.force)
             if len(frame) >= 120:
                 closes[symbol] = frame["close"]
-                volumes[symbol] = frame["volume"]
+                volumes[symbol] = frame.get("volume", pd.Series(dtype=float))
             print(f"{n}/{len(symbols)} {symbol} bars={len(frame)}")
         except Exception as exc:  # noqa: BLE001
             print("skip", symbol, str(exc)[:100])
@@ -291,6 +306,7 @@ def main() -> None:
         "costs": {"fee_bps": 5, "slip_bps": 5},
         "min_days": args.min_days,
         "train_frac": args.train_frac,
+        "source": args.source,
         "notes": "参数只在训练期选择；样本外一次评估。PASS 仍需前向模拟盘验证。",
     }
     (CACHE / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str))
