@@ -69,7 +69,7 @@ def generate_signals(
 
 def scan_pairs(panel: pd.DataFrame, min_corr: float = 0.7) -> list[dict[str, float | str]]:
     """Rank pairs by log-price correlation; the article's first filter."""
-    log_p = np.log(panel.replace(0, np.nan)).dropna()
+    log_p = np.log(panel.replace(0, np.nan))
     out: list[dict[str, float | str]] = []
     codes = list(log_p.columns)
     for i, a in enumerate(codes):

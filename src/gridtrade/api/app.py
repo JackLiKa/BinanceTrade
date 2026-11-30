@@ -1326,7 +1326,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     auto_live = AutoLive(node_client) if node_client is not None else None
     pair_paper = (
-        PairPaper(node_client, list(settings.paper.symbols)) if node_client is not None else None
+        PairPaper(node_client, list(settings.pair_symbols)) if node_client is not None else None
     )
 
     def node_or_503() -> BinanceNodeClient:

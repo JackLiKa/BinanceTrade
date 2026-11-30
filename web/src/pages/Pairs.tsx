@@ -14,8 +14,8 @@ type PairState = {
 }
 
 const initial = {
-  symbol_a: 'SKHYUSDT', symbol_b: 'GOOGLUSDT', capital: 1000, interval: '1m',
-  lookback: 120, entry_z: 2, exit_z: 0, stop_z: 4, max_hold: 240,
+  symbol_a: 'TSMUSDT', symbol_b: 'INTCUSDT', capital: 1000, interval: '1d',
+  lookback: 20, entry_z: 2, exit_z: 0, stop_z: 4, max_hold: 30,
   min_corr: 0.7, allow_weak_pair: false, fee_bps: 2, poll_seconds: 5,
 }
 

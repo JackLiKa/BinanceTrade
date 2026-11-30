@@ -24,12 +24,12 @@ class PairPaperConfig:
     symbol_a: str = "GOOGLUSDT"
     symbol_b: str = "SPCXUSDT"
     capital: float = 1000.0
-    interval: str = "1m"
-    lookback: int = 120
+    interval: str = "1d"
+    lookback: int = 20
     entry_z: float = 2.0
     exit_z: float = 0.0
     stop_z: float = 4.0
-    max_hold: int = 240
+    max_hold: int = 30
     min_corr: float = 0.7
     allow_weak_pair: bool = False
     fee_bps: float = 2.0
@@ -68,11 +68,15 @@ class PairPaper:
         self._closes: pd.DataFrame | None = None
         self._prev_marks: tuple[float, float] | None = None
         self._hold = 0
+        self._hold_days = 0
+        self._daily_date = None
         self._last_trade_side = 0
 
     # -- data ------------------------------------------------------------
-    def _candles(self, symbol: str) -> pd.Series:
-        payload = self.node.candles(symbol.replace("_", ""), interval=self.config.interval, limit=500)
+    def _candles(self, symbol: str, interval: str | None = None) -> pd.Series:
+        payload = self.node.candles(
+            symbol.replace("_", ""), interval=interval or self.config.interval, limit=500
+        )
         rows = payload.get("candles") or []
         if rows and isinstance(rows[0], dict):
             ts = [int(r.get("t") or r.get("time") or 0) for r in rows]
@@ -91,16 +95,22 @@ class PairPaper:
         return panel
 
     # -- scan/control ----------------------------------------------------
-    def scan(self) -> dict[str, Any]:
+    def scan(self, interval: str = "1d") -> dict[str, Any]:
         panels: dict[str, pd.Series] = {}
         for symbol in self.symbols:
             try:
-                panels[symbol] = self._candles(symbol)
+                panels[symbol] = self._candles(symbol, interval=interval)
             except BinanceNodeError as exc:
                 return {"ok": False, "error": exc.msg, "pairs": []}
         panel = pd.DataFrame(panels).dropna(how="all")
         pairs = scan_pairs(panel, min_corr=self.config.min_corr)
-        return {"ok": True, "pairs": pairs, "min_corr": self.config.min_corr, "bars": len(panel)}
+        return {
+            "ok": True,
+            "pairs": pairs,
+            "min_corr": self.config.min_corr,
+            "bars": len(panel),
+            "interval": interval,
+        }
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -157,6 +167,8 @@ class PairPaper:
             )
             self._prev_marks = (self.state.prices_a, self.state.prices_b)
             self._hold = 0
+            self._hold_days = 0
+            self._daily_date = panel.index[-1].date()
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="pairs-paper", daemon=True)
             self._thread.start()
@@ -198,11 +210,19 @@ class PairPaper:
             s = self.state
             if self._closes is None:
                 return
-            # append the current mark as a fresh observation
-            last_ts = self._closes.index[-1] + pd.Timedelta(minutes=1)
-            self._closes.loc[last_ts] = {"a": price_a, "b": price_b}
-            if len(self._closes) > 500:
-                self._closes = self._closes.iloc[-500:]
+            if config.interval.endswith("d"):
+                # Daily mode: only refresh the panel when UTC date changes.
+                today = pd.Timestamp.utcnow().date()
+                if self._daily_date != today:
+                    fresh = self._load()
+                    self._closes = fresh
+                    self._daily_date = today
+                    self._hold_days += 1
+            else:
+                last_ts = self._closes.index[-1] + pd.Timedelta(minutes=1)
+                self._closes.loc[last_ts] = {"a": price_a, "b": price_b}
+                if len(self._closes) > 500:
+                    self._closes = self._closes.iloc[-500:]
             beta, z = spread_stats(self._closes["a"], self._closes["b"], lookback=config.lookback)
             current_z = float(z.iloc[-1]) if len(z) and np.isfinite(z.iloc[-1]) else s.z
             s.beta, s.z, s.prices_a, s.prices_b = beta, current_z, price_a, price_b
@@ -214,8 +234,9 @@ class PairPaper:
                 elif current_z < -config.entry_z:
                     desired = 1
             else:
-                self._hold += 1
-                close = abs(current_z) > config.stop_z or self._hold >= config.max_hold
+                self._hold += 1 if not config.interval.endswith("d") else 0
+                held = self._hold_days if config.interval.endswith("d") else self._hold
+                close = abs(current_z) > config.stop_z or held >= config.max_hold
                 if not close and s.position > 0:
                     close = current_z >= config.exit_z
                 if not close and s.position < 0:

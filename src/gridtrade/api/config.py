@@ -226,6 +226,14 @@ class Settings:
     cors_origins: list[str] = field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
+    pair_symbols: list[str] = field(
+        default_factory=lambda: [
+            "NVDAUSDT", "AMDUSDT", "AVGOUSDT", "QCOMUSDT", "TSMUSDT",
+            "INTCUSDT", "MUUSDT", "GOOGLUSDT", "METAUSDT", "AAPLUSDT",
+            "MSFTUSDT", "AMZNUSDT", "TSLAUSDT", "JPMUSDT", "XOMUSDT",
+            "AMGNUSDT", "SKHYUSDT", "SPCXUSDT",
+        ]
+    )
     paper: PaperConfig = field(default_factory=PaperConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
     env_path: Path = field(default_factory=default_env_path)
@@ -273,6 +281,16 @@ class Settings:
             ],
             token=os.environ.get("GRIDTRADE_TOKEN", "").strip(),
             cors_origins=[o.strip() for o in origins.split(",") if o.strip()],
+            pair_symbols=[
+                item.strip().upper().replace("_", "")
+                for item in os.environ.get(
+                    "GRIDTRADE_PAIR_SYMBOLS",
+                    "NVDAUSDT,AMDUSDT,AVGOUSDT,QCOMUSDT,TSMUSDT,INTCUSDT,MUUSDT,"
+                    "GOOGLUSDT,METAUSDT,AAPLUSDT,MSFTUSDT,AMZNUSDT,TSLAUSDT,"
+                    "JPMUSDT,XOMUSDT,AMGNUSDT,SKHYUSDT,SPCXUSDT",
+                ).split(",")
+                if item.strip()
+            ],
             paper=PaperConfig.from_env(),
             live=LiveConfig.from_env(),
             env_path=default_env_path(),
