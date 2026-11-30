@@ -90,6 +90,19 @@ export function fmtMonth(value: string | null | undefined): string {
   return `${date.getFullYear()}年${date.getMonth() + 1}月`
 }
 
+
+/** Format an ISO/epoch timestamp in Beijing time (Asia/Shanghai). */
+export function fmtBeijingTime(value: string | number | null | undefined): string {
+  const date = parseTime(value)
+  if (!date) return '—'
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour12: false,
+  }).format(date).replace(/\//g, '-')
+}
+
 export function fmtDateTimeLocal(value: string | number | null | undefined): string {
   const date = parseTime(value)
   if (!date) return '—'

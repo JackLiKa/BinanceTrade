@@ -3,7 +3,7 @@ import { FlaskConical, Play, Square, RefreshCw } from 'lucide-react'
 import { api } from '../api'
 import { Badge, Button, Card, CardHead, ErrorNote, Stat } from '../components/ui'
 import { CumulativeChart } from '../components/charts'
-import { fmtMoney } from '../format'
+import { fmtBeijingTime, fmtMoney } from '../format'
 
 type PairRow = { a: string; b: string; corr: number; coint_p?: number; eligible?: boolean; days?: number }
 type PairState = {
@@ -99,7 +99,7 @@ export function PairsPage() {
         <Stat label="权益" value={`$${fmtMoney(state.equity)}`} sub={`本金 $${fmtMoney(state.capital)}`} />
         <Stat label="模拟收益" value={`${state.return_pct >= 0 ? '+' : '−'}${Math.abs(state.return_pct).toFixed(2)}%`} tone={state.return_pct >= 0 ? 1 : -1} />
         <Stat label="当前 z" value={state.z.toFixed(3)} sub={`corr ${state.corr.toFixed(3)} · p ${state.coint_p.toFixed(3)} · beta ${state.beta.toFixed(3)}`} />
-        <Stat label="持仓 bars" value={String(state.trades.length)} sub={state.last_tick_at ?? '—'} />
+        <Stat label="持仓 bars" value={String(state.trades.length)} sub={state.last_tick_at ? `${fmtBeijingTime(state.last_tick_at)} 北京时间` : '—'} />
       </div>
       {state.points.length > 1 ? <div className="mt-3"><CumulativeChart points={state.points} height={200} /></div> : null}
       <div className="mt-4 overflow-auto">

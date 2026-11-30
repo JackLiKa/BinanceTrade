@@ -3,7 +3,7 @@ import { Layers, Play, RefreshCw, Square } from 'lucide-react'
 import { api } from '../api'
 import { Badge, Button, Card, CardHead, ErrorNote, Stat } from '../components/ui'
 import { CumulativeChart } from '../components/charts'
-import { fmtMoney } from '../format'
+import { fmtBeijingTime, fmtMoney } from '../format'
 
 type Pair = { a: string; b: string; sector: string; corr: number; coint_p: number; days: number; beta?: number; z?: number; capital?: number; equity?: number; position?: number }
 type State = { status: string; capital: number; equity: number; return_pct: number; max_drawdown_pct: number; portfolio_z: number; pairs: Pair[]; points: Array<{ t: number; v: number }>; last_error: string | null; last_tick_at: string | null }
@@ -68,7 +68,7 @@ export function PairsPortfolioPage() {
         <Stat label="组合权益" value={`$${fmtMoney(state.equity)}`} sub={`本金 $${fmtMoney(state.capital)}`} />
         <Stat label="组合 z" value={state.portfolio_z.toFixed(3)} />
         <Stat label="最大回撤" value={`-${state.max_drawdown_pct.toFixed(2)}%`} tone={-1} />
-        <Stat label="配对数量" value={String(state.pairs.length)} sub={state.last_tick_at ?? '—'} />
+        <Stat label="配对数量" value={String(state.pairs.length)} sub={state.last_tick_at ? `${fmtBeijingTime(state.last_tick_at)} 北京时间` : '—'} />
       </div>
       {state.points.length > 1 ? <div className="mt-3"><CumulativeChart points={state.points} height={220} /></div> : null}
       <div className="mt-4 overflow-auto">
