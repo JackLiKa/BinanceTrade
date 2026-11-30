@@ -63,7 +63,7 @@ from .paper import PaperEngine
 from .service import INTERVALS, ResearchService
 from .store import Store
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 COOKIE_NAME = "gt_token"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 MODES = {
