@@ -1371,6 +1371,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stop_z=float(payload.get("stop_z", 4.0)),
                 max_hold=int(payload.get("max_hold", 240)),
                 min_corr=float(payload.get("min_corr", 0.7)),
+                coint_p_max=float(payload.get("coint_p_max", 0.05)),
                 allow_weak_pair=bool(payload.get("allow_weak_pair", False)),
                 fee_bps=float(payload.get("fee_bps", 2.0)),
                 poll_seconds=float(payload.get("poll_seconds", 5.0)),

@@ -16,6 +16,7 @@ from typing import Iterable
 
 import numpy as np
 import pandas as pd
+from statsmodels.tsa.stattools import coint
 
 
 def estimate_beta(log_a: Iterable[float], log_b: Iterable[float]) -> float:
@@ -67,7 +68,23 @@ def generate_signals(
     return position
 
 
-def scan_pairs(panel: pd.DataFrame, min_corr: float = 0.7) -> list[dict[str, float | str]]:
+def coint_pvalue(a: pd.Series, b: pd.Series) -> float:
+    """Engle-Granger cointegration p-value on log prices."""
+    pair = pd.DataFrame({"a": a, "b": b}).dropna()
+    if len(pair) < 30:
+        return 1.0
+    try:
+        _, pvalue, _ = coint(np.log(pair["a"].values), np.log(pair["b"].values))
+        return float(pvalue)
+    except Exception:
+        return 1.0
+
+
+def scan_pairs(
+    panel: pd.DataFrame,
+    min_corr: float = 0.7,
+    coint_p_max: float = 0.05,
+) -> list[dict[str, float | str]]:
     """Rank pairs by log-price correlation; the article's first filter."""
     log_p = np.log(panel.replace(0, np.nan))
     out: list[dict[str, float | str]] = []
@@ -78,11 +95,13 @@ def scan_pairs(panel: pd.DataFrame, min_corr: float = 0.7) -> list[dict[str, flo
             if len(pair) < 20:
                 continue
             corr = float(pair[a].corr(pair[b]))
+            pvalue = coint_pvalue(pair[a], pair[b]) if corr >= min_corr else 1.0
             out.append({
                 "a": a,
                 "b": b,
                 "corr": round(corr, 4),
-                "eligible": corr >= min_corr,
+                "coint_p": round(pvalue, 6),
+                "eligible": corr >= min_corr and pvalue < coint_p_max,
                 "days": len(pair),
             })
     return sorted(out, key=lambda row: float(row["corr"]), reverse=True)

@@ -15,8 +15,46 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..research.pairs import estimate_beta, scan_pairs, spread_stats
+from ..research.pairs import coint_pvalue, estimate_beta, scan_pairs, spread_stats
 from .binance_node import BinanceNodeClient, BinanceNodeError
+
+
+SECTORS: dict[str, str] = {
+    # semiconductors
+    "NVDAUSDT": "半导体", "AMDUSDT": "半导体", "AVGOUSDT": "半导体", "QCOMUSDT": "半导体",
+    "TSMUSDT": "半导体", "INTCUSDT": "半导体", "MUUSDT": "半导体", "ARMUSDT": "半导体",
+    "ASMLUSDT": "半导体", "MRVLUSDT": "半导体", "AMATUSDT": "半导体", "LRCXUSDT": "半导体",
+    "KLACUSDT": "半导体", "TXNUSDT": "半导体", "SMCIUSDT": "半导体", "SNDKUSDT": "半导体",
+    "WDCUSDT": "半导体", "STMUSDT": "半导体", "SMHUSDT": "半导体ETF", "SOXXUSDT": "半导体ETF",
+    # mega tech / software / internet
+    "GOOGLUSDT": "科技互联网", "METAUSDT": "科技互联网", "AAPLUSDT": "科技硬件",
+    "MSFTUSDT": "软件云", "AMZNUSDT": "电商云", "NFLXUSDT": "流媒体", "CRMUSDT": "软件云",
+    "ADBEUSDT": "软件云", "NOWUSDT": "软件云", "IBMUSDT": "IT服务", "ORCLUSDT": "软件云",
+    "CSCOUSDT": "网络设备", "TEAMUSDT": "软件云", "ZMUSDT": "软件云", "DDOGUSDT": "软件云",
+    "SNOWUSDT": "软件云", "PANWUSDT": "网络安全", "CRWDUSDT": "网络安全", "NETUSDT": "网络安全",
+    "SHOPUSDT": "电商软件", "ACNUSDT": "IT服务", "BABAUSDT": "中概电商", "PDDUSDT": "中概电商",
+    "MELIUSDT": "拉美电商", "NUUSDT": "拉美金融", "SONYUSDT": "消费电子娱乐",
+    # finance
+    "JPMUSDT": "银行", "BACUSDT": "银行", "GSUSDT": "投行", "MSUSDT": "投行",
+    "BRKBUSDT": "综合金融", "VUSDT": "支付", "PYPLUSDT": "支付", "SOFIUSDT": "金融科技",
+    "HOODUSDT": "券商", "IBKRUSDT": "券商", "COINUSDT": "加密金融", "MSTRUSDT": "加密金融",
+    # energy / materials / commodities
+    "XOMUSDT": "能源", "CVXUSDT": "能源", "OXYUSDT": "能源", "EQTUSDT": "天然气",
+    "XLEUSDT": "能源ETF", "URNMUSDT": "铀矿ETF", "CCJUSDT": "铀矿", "GDXUSDT": "黄金ETF",
+    # healthcare
+    "AMGNUSDT": "生物医药", "JNJUSDT": "医疗健康", "PFEUSDT": "制药", "MRKUSDT": "制药",
+    "ABBVUSDT": "制药", "LLYUSDT": "制药", "UNHUSDT": "医疗保险", "MDTUSDT": "医疗器械",
+    "MRNAUSDT": "生物医药", "VKTXUSDT": "生物医药", "HIMSUSDT": "医疗平台", "TEMUSDT": "医疗数据",
+    "XBIUSDT": "生物科技ETF",
+    # consumer / retail / autos / media
+    "WMTUSDT": "零售", "COSTUSDT": "零售", "HDUSDT": "家装零售", "NKEUSDT": "消费品牌",
+    "MCDUSDT": "餐饮", "KOUSDT": "饮料", "DISUSDT": "影视娱乐", "EBAYUSDT": "电商",
+    "RIVNUSDT": "电动车", "TSLAUSDT": "电动车", "GMEUSDT": "游戏零售",
+    # industrial / ETFs / other
+    "CATUSDT": "工业", "GEVUSDT": "电力设备", "ETNUSDT": "电力设备", "VRTUSDT": "数据中心",
+    "SPYUSDT": "宽基ETF", "QQQUSDT": "科技ETF", "IWMUSDT": "小盘ETF", "IGVUSDT": "软件ETF",
+    "IBITUSDT": "比特币ETF", "SKHYUSDT": "存储", "SPCXUSDT": "航天科技",
+}
 
 
 @dataclass(slots=True)
@@ -31,6 +69,7 @@ class PairPaperConfig:
     stop_z: float = 4.0
     max_hold: int = 30
     min_corr: float = 0.7
+    coint_p_max: float = 0.05
     allow_weak_pair: bool = False
     fee_bps: float = 2.0
     poll_seconds: float = 5.0
@@ -43,6 +82,7 @@ class PairState:
     symbol_b: str = ""
     beta: float = 0.0
     corr: float = 0.0
+    coint_p: float = 1.0
     z: float = 0.0
     position: int = 0
     equity: float = 0.0
@@ -97,19 +137,32 @@ class PairPaper:
     # -- scan/control ----------------------------------------------------
     def scan(self, interval: str = "1d") -> dict[str, Any]:
         panels: dict[str, pd.Series] = {}
+        skipped: list[str] = []
         for symbol in self.symbols:
             try:
                 panels[symbol] = self._candles(symbol, interval=interval)
-            except BinanceNodeError as exc:
-                return {"ok": False, "error": exc.msg, "pairs": []}
+            except BinanceNodeError:
+                skipped.append(symbol)
+        if len(panels) < 2:
+            return {"ok": False, "error": "没有足够的股票代币日线", "pairs": [], "skipped": skipped}
         panel = pd.DataFrame(panels).dropna(how="all")
-        pairs = scan_pairs(panel, min_corr=self.config.min_corr)
+        pairs = scan_pairs(
+            panel, min_corr=self.config.min_corr, coint_p_max=self.config.coint_p_max
+        )
+        for row in pairs:
+            sector_a = SECTORS.get(str(row["a"]), "其他")
+            sector_b = SECTORS.get(str(row["b"]), "其他")
+            row["sector_a"] = sector_a
+            row["sector_b"] = sector_b
+            row["same_sector"] = sector_a == sector_b
         return {
             "ok": True,
             "pairs": pairs,
             "min_corr": self.config.min_corr,
+            "coint_p_max": self.config.coint_p_max,
             "bars": len(panel),
             "interval": interval,
+            "skipped": skipped,
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -121,6 +174,7 @@ class PairPaper:
                 "symbol_b": s.symbol_b,
                 "beta": round(s.beta, 6),
                 "corr": round(s.corr, 4),
+                "coint_p": round(s.coint_p, 6),
                 "z": round(s.z, 4),
                 "position": s.position,
                 "equity": round(s.equity, 4),
@@ -146,11 +200,17 @@ class PairPaper:
             self._closes = panel
             beta, z = spread_stats(panel["a"], panel["b"], lookback=self.config.lookback)
             corr = float(np.log(panel["a"]).corr(np.log(panel["b"])))
+            coint_p = coint_pvalue(panel["a"], panel["b"])
             current_z = float(z.iloc[-1]) if len(z) and np.isfinite(z.iloc[-1]) else 0.0
             if corr < self.config.min_corr and not self.config.allow_weak_pair:
                 raise ValueError(
                     f"相关性 {corr:.3f} < {self.config.min_corr:.2f}；"
                     "文章要求同行业强相关。若仅研究可开启 allow_weak_pair。"
+                )
+            if coint_p >= self.config.coint_p_max and not self.config.allow_weak_pair:
+                raise ValueError(
+                    f"协整 p={coint_p:.4f} >= {self.config.coint_p_max:.2f}；"
+                    "日线价差没有通过协整检验。若仅研究可开启 allow_weak_pair。"
                 )
             self.state = PairState(
                 status="running",
@@ -158,6 +218,7 @@ class PairPaper:
                 symbol_b=self.config.symbol_b,
                 beta=beta,
                 corr=corr,
+                coint_p=coint_p,
                 z=current_z,
                 equity=self.config.capital,
                 capital=self.config.capital,
