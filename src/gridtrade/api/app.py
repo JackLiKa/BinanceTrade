@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
@@ -39,6 +40,7 @@ from .config import Settings
 from .auto_live import AutoLive, AutoLiveConfig
 from .pairs_paper import PairPaper, PairPaperConfig
 from .pairs_portfolio import PairsPortfolio, PortfolioConfig
+from .trading import TradingService
 from .binance_node import BinanceNodeClient, BinanceNodeError
 from .jobs import JobQueue
 from .live import LiveMarket
@@ -63,7 +65,7 @@ from .paper import PaperEngine
 from .service import INTERVALS, ResearchService
 from .store import Store
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 COOKIE_NAME = "gt_token"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 MODES = {
@@ -318,6 +320,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log.warning("recovered %s stale run(s) from previous process", recovered)
         jobs.start()
         paper.autostart()
+        if trading is not None and os.environ.get("GRIDTRADE_TRADE_AUTORUN", "0").strip().lower() in {"1", "true", "yes"}:
+            trading.start()
         symbols = service.symbols()
         log.info(
             "gridtrade api up: data=%s symbols=%s web=%s",
@@ -330,6 +334,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             jobs.stop()
+            if trading is not None:
+                trading.stop()
             paper.close()
             await live.close()
 
@@ -1173,6 +1179,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     pair_portfolio = (
         PairsPortfolio(node_client, list(settings.pair_symbols)) if node_client is not None else None
     )
+    trading = TradingService(node_client, settings.var_dir) if node_client is not None else None
+    app.state.trading = trading
 
     def node_or_503() -> BinanceNodeClient:
         if node_client is None:
@@ -1280,6 +1288,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if pair_paper is None:
             raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
         return await asyncio.to_thread(pair_paper.stop)
+
+    # -- US stock-token sector rotation trading ---------------------------
+    def trade_or_503() -> TradingService:
+        if trading is None:
+            raise HTTPException(status_code=503, detail="未配置 Binance 执行节点")
+        return trading
+
+    @app.get("/api/trade/overview", dependencies=guarded)
+    async def trade_overview() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().overview)
+
+    @app.get("/api/trade/positions", dependencies=guarded)
+    async def trade_positions() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().positions_view)
+
+    @app.get("/api/trade/algo-orders", dependencies=guarded)
+    async def trade_algo_orders() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().algo_orders_view)
+
+    @app.get("/api/trade/plan", dependencies=guarded)
+    async def trade_plan() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().plan_view)
+
+    @app.get("/api/trade/trades", dependencies=guarded)
+    async def trade_trades(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().trades_view, limit)
+
+    @app.get("/api/trade/runs", dependencies=guarded)
+    async def trade_runs(limit: int = Query(20, ge=1, le=200)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().runs_view, limit)
+
+    @app.get("/api/trade/equity", dependencies=guarded)
+    async def trade_equity(hours: int = Query(72, ge=1, le=24 * 365)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().equity_view, hours)
+
+    @app.post("/api/trade/run", dependencies=guarded)
+    async def trade_run(payload: dict[str, Any]) -> dict[str, Any]:
+        if not payload.get("confirm"):
+            raise HTTPException(status_code=400, detail="必须 confirm=true")
+        execute = bool(payload.get("execute", True))
+        try:
+            return await asyncio.to_thread(trade_or_503().run_once, execute=execute)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=503, detail=f"交易运行失败: {exc}") from exc
+
+    @app.get("/api/trade/symbols", dependencies=guarded)
+    async def trade_symbols() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().symbols)
+
+    @app.post("/api/trade/symbols", dependencies=guarded)
+    async def trade_update_symbol(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                trade_or_503().update_symbol,
+                str(payload.get("symbol", "")),
+                bias=payload.get("bias"),
+                enabled=payload.get("enabled"),
+                sector=payload.get("sector"),
+                note=payload.get("note"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/auto-live", dependencies=guarded)
     async def auto_live_status() -> dict[str, Any]:

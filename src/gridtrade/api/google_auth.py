@@ -518,7 +518,7 @@ class GoogleWebOAuth:
     """Standard OAuth authorization-code flow (Web application client).
 
     Redirect URI must be HTTPS (current public endpoint is
-    https://gt.jacklika.com). Google's account chooser appears directly.
+    https://bt.jacklika.com). Google's account chooser appears directly.
     """
 
     def __init__(

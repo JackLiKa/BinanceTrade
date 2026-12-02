@@ -893,6 +893,17 @@ export const api = {
   paperRuns: (limit = 30) => request<{ runs: PaperRun[] }>(`/api/paper/runs?limit=${limit}`),
 
 
+  tradeOverview: () => request<Record<string, unknown>>('/api/trade/overview'),
+  tradePositions: () => request<Record<string, unknown>[]>('/api/trade/positions'),
+  tradeAlgoOrders: () => request<Record<string, unknown>[]>('/api/trade/algo-orders'),
+  tradePlan: () => request<Record<string, unknown>[]>('/api/trade/plan'),
+  tradeTrades: (limit = 50) => request<Record<string, unknown>[]>(`/api/trade/trades?limit=${limit}`),
+  tradeRuns: (limit = 20) => request<Record<string, unknown>[]>(`/api/trade/runs?limit=${limit}`),
+  tradeRun: () => request<Record<string, unknown>>('/api/trade/run', json({ confirm: true })),
+  tradeSymbols: () => request<Record<string, unknown>[]>('/api/trade/symbols'),
+  tradeUpdateSymbol: (body: Record<string, unknown>) => request<Record<string, unknown>>('/api/trade/symbols', json(body)),
+  tradeEquity: (hours = 72) => request<Record<string, unknown>[]>(`/api/trade/equity?hours=${hours}`),
+
   binanceHealth: () =>
     request<{ ok: boolean; node_url: string; health: BinanceNodeHealth }>('/api/binance/health'),
 

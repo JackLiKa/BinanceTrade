@@ -13,6 +13,7 @@ export const ROUTES = [
   'auto-live',
   'pairs',
   'pairs-portfolio',
+  'trade',
   'orders',
   'positions',
   'risk',

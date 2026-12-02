@@ -235,7 +235,7 @@ def select_params(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base", default="https://gt.jacklika.com")
+    parser.add_argument("--base", default="https://bt.jacklika.com")
     parser.add_argument("--token", default=os.environ.get("GRIDTRADE_TOKEN", ""))
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--source", choices=("binance", "us"), default="binance")

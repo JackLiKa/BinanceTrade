@@ -19,6 +19,7 @@ import {
   Settings as SettingsIcon,
   ShieldAlert,
   Wallet,
+  Zap,
   X,
 } from 'lucide-react'
 import { cx, fmtPct, fmtPrice, timeAgo } from '../format'
@@ -47,6 +48,7 @@ const NAV: NavItem[] = [
   { route: 'auto-live', label: '自动实盘', icon: Bot, mobile: false },
   { route: 'pairs', label: '配对模拟', icon: FlaskConical, mobile: false },
   { route: 'pairs-portfolio', label: '配对组合', icon: Layers, mobile: false },
+  { route: 'trade', label: '交易', icon: Zap, mobile: false },
   { route: 'orders', label: '订单与成交', icon: ListOrdered, mobile: false },
   { route: 'positions', label: '持仓', icon: Wallet, mobile: false },
   { route: 'risk', label: '风控', icon: ShieldAlert, mobile: true },
@@ -74,6 +76,7 @@ export const TITLES: Record<RouteName, string> = {
   'auto-live': '自动实盘',
   'pairs': '配对模拟',
   'pairs-portfolio': '多配对组合',
+  'trade': '交易',
   orders: '订单与成交',
   positions: '持仓',
   risk: '风控',
