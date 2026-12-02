@@ -68,12 +68,13 @@ CREATE TABLE IF NOT EXISTS trades (
   id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, qty REAL,
   entry_ts REAL, entry_price REAL, exit_ts REAL, exit_price REAL,
   tp_trigger REAL, sl_trigger REAL, pnl REAL, roi_pct REAL,
-  exit_reason TEXT, holding_minutes REAL, margin REAL, notional REAL, note TEXT
+  exit_reason TEXT, holding_minutes REAL, margin REAL, notional REAL, note TEXT,
+  source_signal_id INTEGER, source TEXT
 );
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY, ts REAL, duration_ms INTEGER, scanned INTEGER,
   triggered INTEGER, opened INTEGER, closed INTEGER, equity REAL,
-  available REAL, error TEXT
+  available REAL, error TEXT, skipped_json TEXT
 );
 CREATE TABLE IF NOT EXISTS equity_curve (
   ts REAL PRIMARY KEY, wallet REAL, margin REAL, available REAL, upnl REAL
@@ -113,8 +114,14 @@ class TradingService:
         self._consecutive_failures = 0
         self._paused = False
         self._risk_off = False
+        self._control_path = self.var_dir / "trade_control.json"
+        self._kill = False
+        self._paused = False
+        self._control_reason: str | None = None
+        self._last_skips: list[dict[str, Any]] = []
         self._init_db()
         self._seed_symbols()
+        self._load_control()
 
     # -- infrastructure --------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -125,6 +132,48 @@ class TradingService:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(DDL)
+            # migrate databases created by v0.3.5
+            for statement in (
+                "ALTER TABLE trades ADD COLUMN source_signal_id INTEGER",
+                "ALTER TABLE trades ADD COLUMN source TEXT",
+                "ALTER TABLE runs ADD COLUMN skipped_json TEXT",
+            ):
+                try:
+                    conn.execute(statement)
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_trades_source_signal "
+                "ON trades(source_signal_id) WHERE source_signal_id IS NOT NULL"
+            )
+
+    def _load_control(self) -> None:
+        if not self._control_path.exists():
+            return
+        try:
+            data = json.loads(self._control_path.read_text(encoding="utf-8"))
+            self._kill = bool(data.get("kill", False))
+            self._paused = bool(data.get("paused", False))
+            self._control_reason = data.get("reason")
+        except Exception:
+            return
+
+    def _save_control(self) -> None:
+        self._control_path.write_text(json.dumps({
+            "kill": self._kill, "paused": self._paused,
+            "reason": self._control_reason, "ts": time.time(),
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def set_kill(self, enable: bool) -> dict[str, Any]:
+        """enable=False means risk-off: protect/close only, no new entries."""
+        with self._lock:
+            self._kill = not enable
+            if enable:
+                self._risk_off = False
+            self._control_reason = None if enable else "manual kill: 只平不开"
+            self._save_control()
+            self._audit("control.kill", {"enable": enable, "reason": self._control_reason})
+            return {"kill": self._kill, "paused": self._paused, "reason": self._control_reason}
 
     def _seed_symbols(self) -> None:
         with self._connect() as conn:
@@ -399,20 +448,29 @@ class TradingService:
         side = candidate["side"]
         entry = float(candidate["entry"])
         qty = float(candidate["qty"])
+        with self._connect() as conn:
+            duplicate = conn.execute(
+                "SELECT id FROM trades WHERE source_signal_id=? LIMIT 1", (candidate["signal_id"],)
+            ).fetchone()
+        if duplicate:
+            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：该 signal 已开过仓", symbol)
+            return False
         if available < required:
-            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：可用 {available:.2f} < 需要 {required:.2f}")
+            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：可用 {available:.2f} < 需要 {required:.2f}", symbol)
             return False
         if qty < MIN_QTY or qty * entry < MIN_NOTIONAL:
-            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：数量 {qty} / 名义 {qty*entry:.2f} 低于最小")
+            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：数量 {qty} / 名义 {qty*entry:.2f} 低于最小", symbol)
             return False
         if len(self.positions()) >= MAX_POSITIONS:
-            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：已有 {MAX_POSITIONS} 个持仓")
+            self._record_skip(candidate["signal_id"], f"跳过 {symbol}：已有 {MAX_POSITIONS} 个持仓", symbol)
             return False
         # set leverage first
         try:
-            self._gw("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": LEVERAGE}, signed=True, confirm=True)
+            self._audit("leverage.write.before", {"symbol": symbol, "leverage": LEVERAGE})
+            lev_resp = self._gw("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": LEVERAGE}, signed=True, confirm=True)
+            self._audit("leverage.write.after", {"symbol": symbol, "leverage": LEVERAGE, "response": lev_resp})
         except Exception as exc:  # noqa: BLE001
-            self._record_skip(candidate["signal_id"], f"杠杆设置失败 {symbol}: {exc}")
+            self._record_skip(candidate["signal_id"], f"杠杆设置失败 {symbol}: {exc}", symbol)
             return False
         params = {
             "symbol": symbol, "side": "BUY" if side == "LONG" else "SELL",
@@ -437,10 +495,11 @@ class TradingService:
         entry_price = _num(response.get("avgPrice"), entry) or entry
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,tp_trigger,sl_trigger,margin,notional,note)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,tp_trigger,sl_trigger,margin,notional,note,source_signal_id,source)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (symbol, side, qty, time.time(), entry_price, candidate["tp"], candidate["sl"],
-                 candidate["margin"], candidate["notional"], f"signal={candidate['signal_id']} order={order_id}"),
+                 candidate["margin"], candidate["notional"], f"signal={candidate['signal_id']} order={order_id}",
+                 candidate["signal_id"], "userTrades"),
             )
         # protection immediately; no new position may remain unprotected
         position = {
@@ -453,7 +512,8 @@ class TradingService:
             self._audit("position.unprotected", {"symbol": symbol, "side": side})
         return True
 
-    def _record_skip(self, signal_id: int | None, reason: str) -> None:
+    def _record_skip(self, signal_id: int | None, reason: str, symbol: str | None = None) -> None:
+        self._last_skips.append({"signal_id": signal_id, "symbol": symbol, "reason": reason})
         if signal_id is None:
             return
         with self._connect() as conn:
@@ -469,6 +529,7 @@ class TradingService:
             started = time.time()
             error = None
             opened = 0
+            self._last_skips = []
             try:
                 scan = self.scan()
                 account = self.account()
@@ -483,13 +544,18 @@ class TradingService:
                     ).fetchone()
                 if first and float(first["margin"] or 0) > 0:
                     self._risk_off = margin_now < float(first["margin"]) * 0.8
+                    if self._risk_off and not self._kill:
+                        self._kill = True
+                        self._control_reason = "单日亏损超过权益20%：只平不开"
+                        self._save_control()
                 # Always repair protection for existing positions.
                 stop_online = True
                 for position in positions:
+                    self._ensure_trade_for_position(position)
                     if not self.ensure_protection(position):
                         stop_online = False
-                if execute and self._paused:
-                    error = "连续下单失败，已暂停开新仓"
+                if execute and (self._paused or self._kill):
+                    error = self._control_reason or ("连续下单失败，已暂停开新仓" if self._paused else "kill: 只平不开")
                 elif execute and not self._risk_off:
                     if len(positions) < MAX_POSITIONS:
                         candidates = self.plan(scan)
@@ -503,23 +569,79 @@ class TradingService:
                                 self._paused = True
                                 error = "连续下单失败 3 次，已暂停开新仓"
                 self._write_equity(account)
-                self._watch_trades(positions)
-                self._write_run(started, scan, opened, error, account)
+                closed = self._watch_trades(positions)
+                self._write_run(started, scan, opened, error, account, self._last_skips, closed)
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
-                self._write_run(started, {"scanned": 0, "triggered": 0}, 0, error, {})
+                self._write_run(started, {"scanned": 0, "triggered": 0}, 0, error, {}, self._last_skips, 0)
             summary = self.summary()
             summary["actions"] = {"opened": opened}
             summary["error"] = error
             return summary
 
-    def _watch_trades(self, positions: list[dict[str, Any]]) -> None:
-        """Reconcile exchange-side TP/SL closes from real userTrades fills.
+    def _ensure_trade_for_position(self, position: dict[str, Any]) -> None:
+        symbol = str(position.get("symbol"))
+        side = str(position.get("positionSide") or ("LONG" if float(position.get("positionAmt") or 0) > 0 else "SHORT"))
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM trades WHERE symbol=? AND side=? AND exit_ts IS NULL ORDER BY id DESC LIMIT 1",
+                (symbol, side),
+            ).fetchone()
+            if existing:
+                return
+            signal = conn.execute(
+                "SELECT id FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 1", (symbol,)
+            ).fetchone()
+            signal_id = int(signal["id"]) if signal else None
+            entry = _num(position.get("entryPrice"), 0.0) or 0.0
+            qty = abs(_num(position.get("positionAmt"), 0.0) or 0.0)
+            lev = int(_num(position.get("leverage"), LEVERAGE) or LEVERAGE)
+            notional = abs(_num(position.get("notional"), qty * (_num(position.get("markPrice"), 0.0) or 0.0)) or 0.0)
+            margin = notional / lev if lev else 0.0
+            entry_ts = time.time()
+            update = _num(position.get("updateTime"), 0.0)
+            if update and update > 1e12:
+                entry_ts = update / 1000
+            conn.execute(
+                "INSERT OR IGNORE INTO trades(symbol,side,qty,entry_ts,entry_price,tp_trigger,sl_trigger,"
+                "margin,notional,note,source_signal_id,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (symbol, side, qty, entry_ts, entry, None, None, margin, notional,
+                 "adopted existing exchange position", signal_id, "derived"),
+            )
 
-        No synthetic exit price is written: if Binance has no fill yet, the
-        trade stays open.  Historical rows are only updated, never deleted.
-        """
+    def _close_position(self, symbol: str, position_side: str, qty: float) -> dict[str, Any]:
+        """Manual market close; cancel that position's algo orders first."""
+        side = "SELL" if position_side == "LONG" else "BUY"
+        for algo in self.open_algo_orders():
+            if str(algo.get("symbol")) != symbol or str(algo.get("positionSide")) != position_side:
+                continue
+            try:
+                self._algo("DELETE", {"symbol": symbol, "algoId": algo.get("algoId")})
+            except Exception:
+                pass
+        params = {
+            "symbol": symbol, "side": side, "positionSide": position_side,
+            "type": "MARKET", "quantity": f"{abs(qty):.2f}",
+            "newClientOrderId": f"gtc{int(time.time()*1000)}"[:36],
+        }
+        self._audit("order.close.before", {"request": params})
+        response = self._gw("POST", "/fapi/v1/order", params, signed=True, confirm=True)
+        self._audit("order.close.after", {"request": params, "response": response})
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO orders(ts,symbol,side,position_side,type,qty,price,trigger_price,close_position,"
+                "request_json,response_json,exchange_order_id,algo_id,status,error,source_signal_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (time.time(), symbol, side, position_side, "MARKET", abs(qty), None, None, 0,
+                 json.dumps(params), json.dumps(response), str(response.get("orderId") or ""), "",
+                 str(response.get("status") or "NEW"), None, None),
+            )
+        return response
+
+    def _watch_trades(self, positions: list[dict[str, Any]]) -> int:
+        """Archive closes from real userTrades; fall back to mark only if needed."""
         live = {str(p.get("symbol")) for p in positions}
+        closed = 0
         with self._connect() as conn:
             open_rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM trades WHERE exit_ts IS NULL ORDER BY id"
@@ -528,38 +650,54 @@ class TradingService:
             symbol = str(row.get("symbol"))
             if symbol in live:
                 continue
-            try:
-                fills = self._gw(
-                    "GET", "/fapi/v1/userTrades", {"symbol": symbol, "limit": 100}, signed=True
-                ) or []
-            except Exception:  # noqa: BLE001
-                continue
             entry_ts = float(row.get("entry_ts") or 0)
             entry_side = "BUY" if row.get("side") == "LONG" else "SELL"
-            # fills after the entry, on the closing side
-            candidates = [
-                f for f in fills
-                if _num(f.get("time"), 0.0) and float(f["time"]) / 1000 >= entry_ts
-                and str(f.get("side")) != entry_side
-            ]
-            if not candidates:
+            source = "derived"
+            candidates: list[dict[str, Any]] = []
+            try:
+                fills = self._gw("GET", "/fapi/v1/userTrades", {"symbol": symbol, "limit": 100}, signed=True) or []
+                candidates = [
+                    f for f in fills
+                    if _num(f.get("time"), 0.0) and float(f["time"]) / 1000 >= entry_ts
+                    and str(f.get("side")) != entry_side
+                ]
+                if candidates:
+                    source = "userTrades"
+            except Exception:
+                pass
+            exit_price = None
+            if candidates:
+                qty = sum(abs(_num(f.get("qty"), 0.0) or 0.0) for f in candidates)
+                quote = sum(abs(_num(f.get("quoteQty"), 0.0) or 0.0) for f in candidates)
+                if qty > 0:
+                    exit_price = quote / qty
+            if exit_price is None:
+                try:
+                    tick = self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
+                    exit_price = _num(tick.get("markPrice"), 0.0)
+                except Exception:
+                    exit_price = None
+            if exit_price is None:
                 continue
-            qty = sum(abs(_num(f.get("qty"), 0.0) or 0.0) for f in candidates)
-            if qty <= 0:
-                continue
-            quote = sum(abs(_num(f.get("quoteQty"), 0.0) or 0.0) for f in candidates)
-            exit_price = quote / qty
             pnl = (exit_price - float(row["entry_price"])) * float(row["qty"])
             if row.get("side") == "SHORT":
                 pnl = -pnl
             margin = float(row.get("margin") or 0.0)
+            tp = _num(row.get("tp_trigger"), None)
+            sl = _num(row.get("sl_trigger"), None)
+            if row.get("side") == "LONG":
+                reason = "止盈" if tp and exit_price >= tp else "止损" if sl and exit_price <= sl else "手动"
+            else:
+                reason = "止盈" if tp and exit_price <= tp else "止损" if sl and exit_price >= sl else "手动"
             with self._connect() as conn:
                 conn.execute(
-                    "UPDATE trades SET exit_ts=?, exit_price=?, pnl=?, roi_pct=?,"
-                    " exit_reason=?, holding_minutes=? WHERE id=?",
+                    "UPDATE trades SET exit_ts=?, exit_price=?, pnl=?, roi_pct=?, exit_reason=?,"
+                    " holding_minutes=?, source=? WHERE id=?",
                     (time.time(), exit_price, pnl, pnl / margin * 100 if margin else 0,
-                     "TP/SL/交易所平仓", (time.time() - entry_ts) / 60, row["id"]),
+                     reason, (time.time() - entry_ts) / 60, source, row["id"]),
                 )
+            closed += 1
+        return closed
 
     def _write_equity(self, account: dict[str, Any]) -> None:
         with self._connect() as conn:
@@ -572,15 +710,17 @@ class TradingService:
             )
 
     def _write_run(self, started: float, scan: dict[str, Any], opened: int,
-                   error: str | None, account: dict[str, Any]) -> None:
+                   error: str | None, account: dict[str, Any],
+                   skipped: list[dict[str, Any]] | None = None, closed: int = 0) -> None:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO runs(ts,duration_ms,scanned,triggered,opened,closed,equity,available,error)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs(ts,duration_ms,scanned,triggered,opened,closed,equity,available,error,skipped_json)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (started, int((time.time() - started) * 1000), scan.get("scanned", 0),
-                 scan.get("triggered", 0), opened, 0,
+                 scan.get("triggered", 0), opened, closed,
                  _num(account.get("totalMarginBalance"), 0.0),
-                 _num(account.get("availableBalance"), 0.0), error),
+                 _num(account.get("availableBalance"), 0.0), error,
+                 json.dumps(skipped or [], ensure_ascii=False)),
             )
 
     # -- read models -----------------------------------------------------
@@ -724,6 +864,57 @@ class TradingService:
             })
         return out
 
+    def signals_view(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM signals ORDER BY id DESC LIMIT ?", (limit,)
+            )]
+
+    def report(self) -> dict[str, Any]:
+        overview = self.overview()
+        with self._connect() as conn:
+            run = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        last_run: dict[str, Any] = {"opened": 0, "closed": 0, "skipped": [], "error": None}
+        if run:
+            last_run = {
+                "opened": int(run["opened"] or 0), "closed": int(run["closed"] or 0),
+                "skipped": json.loads(run["skipped_json"] or "[]"),
+                "error": run["error"],
+            }
+        errors = [last_run["error"]] if last_run.get("error") else []
+        return {
+            "ts": time.time(),
+            "equity": overview["margin_balance"], "available": overview["available_balance"],
+            "upnl": overview["unrealized_pnl"],
+            "positions": self.positions_view(),
+            "algo_orders": self.algo_orders_view(),
+            "plan": self.plan_view(),
+            "last_run": last_run,
+            "errors": errors,
+            "control": {"kill": self._kill, "paused": self._paused, "reason": self._control_reason},
+        }
+
+    def kill(self, enable: bool) -> dict[str, Any]:
+        return self.set_kill(enable)
+
+    def manual_close(self, symbol: str, position_side: str | None = None) -> dict[str, Any]:
+        symbol = symbol.upper()
+        target = None
+        for p in self.positions():
+            if str(p.get("symbol")) != symbol:
+                continue
+            side = str(p.get("positionSide") or ("LONG" if float(p.get("positionAmt") or 0) > 0 else "SHORT"))
+            if position_side and side != position_side.upper():
+                continue
+            target = (side, abs(_num(p.get("positionAmt"), 0.0) or 0.0))
+            break
+        if target is None:
+            raise ValueError(f"没有 {symbol} 持仓")
+        response = self._close_position(symbol, target[0], target[1])
+        time.sleep(1)
+        self._watch_trades(self.positions())
+        return {"symbol": symbol, "side": target[0], "response": response}
+
     def summary(self) -> dict[str, Any]:
         return {
             "overview": self.overview(),
@@ -732,6 +923,7 @@ class TradingService:
             "plan": self.plan_view(),
             "trades": self.trades_view(20),
             "runs": self.runs_view(5),
+            "control": {"kill": self._kill, "paused": self._paused, "reason": self._control_reason},
         }
 
     def update_symbol(self, symbol: str, *, bias: int | None = None, enabled: bool | None = None,

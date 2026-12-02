@@ -1311,6 +1311,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def trade_plan() -> list[dict[str, Any]]:
         return await asyncio.to_thread(trade_or_503().plan_view)
 
+    @app.get("/api/trade/signals", dependencies=guarded)
+    async def trade_signals(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().signals_view, limit)
+
+    @app.get("/api/trade/report", dependencies=guarded)
+    async def trade_report() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().report)
+
+    @app.post("/api/trade/kill", dependencies=guarded)
+    async def trade_kill(payload: dict[str, Any]) -> dict[str, Any]:
+        if "enable" not in payload:
+            raise HTTPException(status_code=400, detail="必须提供 enable")
+        return await asyncio.to_thread(trade_or_503().kill, bool(payload["enable"]))
+
+    @app.post("/api/trade/close", dependencies=guarded)
+    async def trade_close(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                trade_or_503().manual_close,
+                str(payload.get("symbol", "")),
+                payload.get("position_side"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/trade/trades", dependencies=guarded)
     async def trade_trades(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
         return await asyncio.to_thread(trade_or_503().trades_view, limit)
