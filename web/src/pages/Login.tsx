@@ -115,7 +115,7 @@ export function Login() {
     // Browser: standard OAuth redirect shows Google's account chooser. The
     // Android WebView cannot host Google's embedded OAuth page, so it keeps
     // using the device-code flow.
-    const shell = navigator.userAgent.includes('GridtradeShell')
+    const shell = navigator.userAgent.includes('BinancetradeShell')
     if (google?.web_enabled) {
       const query = 'next=' + encodeURIComponent(location.hash || '/') + (shell ? '&app=1' : '')
       const url = '/api/auth/google/web/start?' + query
@@ -181,7 +181,7 @@ export function Login() {
                 <Activity size={18} className="text-accent" />
               </div>
               <div>
-                <div className="text-[14px] font-semibold tracking-wide text-ink">Gridtrade</div>
+                <div className="text-[14px] font-semibold tracking-wide text-ink">Binancetrade</div>
                 <div className="text-[10px] uppercase tracking-[0.2em] text-faint">
                   研究终端
                 </div>
@@ -212,7 +212,7 @@ export function Login() {
           <div className="md:hidden">
             <div className="flex items-center gap-2">
               <Activity size={16} className="text-accent" />
-              <span className="text-[13px] font-semibold text-ink">Gridtrade 研究终端</span>
+              <span className="text-[13px] font-semibold text-ink">Binancetrade 研究终端</span>
             </div>
           </div>
           <div>

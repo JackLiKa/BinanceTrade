@@ -5,7 +5,7 @@ The adapter runs on the Tokyo node and binds **only** the WireGuard address
 This module is intentionally thin: no signing, no credentials — the adapter owns
 the API key and the trading lock. The panel can only read.
 
-Set ``GRIDTRADE_BINANCE_NODE_URL`` (e.g. ``http://10.66.0.2:8100``) to enable;
+Set ``BINANCETRADE_BINANCE_NODE_URL`` (e.g. ``http://10.66.0.2:8100``) to enable;
 when empty the routes answer 503 and the page shows "未配置".
 """
 

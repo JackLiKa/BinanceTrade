@@ -1,11 +1,11 @@
-# Gridtrade Panel
+# Binancetrade Panel
 
-面向 `gridtrade` 引擎的单用户量化面板：FastAPI 后端（SQLite 持久化 + 后台研究队列），
+面向 `binancetrade` 引擎的单用户量化面板：FastAPI 后端（SQLite 持久化 + 后台研究队列），
 以及一套同时服务两种外壳的 React 单页应用——浏览器（桌面侧边栏）与 WebView APK
 （移动端底部导航）。
 
 面板以研究与模拟为主，另提供 **Binance 账户/执行节点只读分析**。实盘下单能力尚未开放，默认锁死
-（`GRIDTRADE_LIVE_TRADING=0`），需要显式配置凭据、确认风险并开启总开关后才会发送真实订单。
+（`BINANCETRADE_LIVE_TRADING=0`），需要显式配置凭据、确认风险并开启总开关后才会发送真实订单。
 
 英文文档见 [README.en.md](README.en.md)。
 
@@ -14,8 +14,8 @@
 ## 包含什么
 
 ```
-src/gridtrade/            引擎、策略、OMS、模拟撮合、研究运行器
-src/gridtrade/api/        FastAPI 应用、配置、SQLite 存储、任务队列、行情推送
+src/binancetrade/            引擎、策略、OMS、模拟撮合、研究运行器
+src/binancetrade/api/        FastAPI 应用、配置、SQLite 存储、任务队列、行情推送
 web/                      React 19 + Vite 6 + Tailwind 4 单页应用（hash 路由，12 个页面）
 apk/                      无 Gradle 的 Android 构建：manifest、单个 Activity、build.sh
 research/                 parquet 数据集、抓取脚本、回测辅助
@@ -40,7 +40,7 @@ python3 -m venv .venv
 
 cd web && pnpm install && pnpm build && cd ..
 
-.venv/bin/python -m gridtrade.api
+.venv/bin/python -m binancetrade.api
 # -> http://127.0.0.1:8000  （SPA 与 API 同源）
 ```
 
@@ -48,7 +48,7 @@ SPA 从 `web/dist` 提供。做前端开发时改用 Vite dev server（把 `/api
 
 ```bash
 cd web && pnpm dev     # http://localhost:5173
-.venv/bin/python -m gridtrade.api
+.venv/bin/python -m binancetrade.api
 ```
 
 ### 在线实例
@@ -61,13 +61,13 @@ cd web && pnpm dev     # http://localhost:5173
 
 面板默认使用 **Google 账号登录**（标准 OAuth，Web 应用客户端）。点击后直接打开 Google 账号选择页，
 授权后回到 `https://gt.jacklika.com` 并设置 30 天 `gt_token` httpOnly Cookie。
-APK 通过系统浏览器完成同一流程，再用 `gridtrade://oauth` 深链回 App。设备流作为备用方案保留。
+APK 通过系统浏览器完成同一流程，再用 `binancetrade://oauth` 深链回 App。设备流作为备用方案保留。
 
 静态令牌仍是备用方式（登录页“使用访问令牌登录”）：令牌在服务器 `var/token`（权限 `0600`），
 支持 `Authorization: Bearer <token>`、`X-API-Token: <token>` 与 `/api/auth/login` Cookie；
 WebSocket 用 `?token=<token>`。
 
-> Google 登录前提：广州服务器通过东京节点中继访问 Google（`GRIDTRADE_GOOGLE_RELAY`），
+> Google 登录前提：广州服务器通过东京节点中继访问 Google（`BINANCETRADE_GOOGLE_RELAY`），
 > `/admin` 已配置 TV（设备流）与 Web（账号选择页）两套客户端。详见
 > [15](docs/memory/15-HTTPS与标准Google-OAuth-2026-11-18.md)。
 
@@ -77,61 +77,61 @@ WebSocket 用 `?token=<token>`。
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `GRIDTRADE_HOST` | `127.0.0.1` | 监听地址（局域网使用设 `0.0.0.0`） |
-| `GRIDTRADE_PORT` | `8000` | HTTP 端口 |
-| `GRIDTRADE_TOKEN` | 自动生成 | 覆盖令牌，不再读取 `var/token` |
-| `GRIDTRADE_DATA` | `research/data` | Parquet 数据集目录 |
-| `GRIDTRADE_VAR` | `var` | SQLite 数据库、令牌、任务产物 |
-| `GRIDTRADE_WEB` | `web/dist` | 构建后的 SPA |
-| `GRIDTRADE_SYMBOL` | `GOOGLUSDT` | 默认交易对 |
-| `GRIDTRADE_AUTORUN` | `1` | 启动时把上一进程遗留的排队/运行中任务标记为失败 |
-| `GRIDTRADE_MARKET_LIVE` | `1` | 是否访问 Binance 实时行情；服务器出网被墙时设 `0`，否则每请求会等待连接超时 |
-| `GRIDTRADE_PROXY` | 空 | 访问 Binance 的代理（`http://host:port` 或 `socks5://host:port`），需能 CONNECT 到 443 |
-| `GRIDTRADE_GOOGLE_RELAY` | 空 | 东京 Google OAuth 中继地址，如 `http://10.66.0.2:8101` |
-| `GRIDTRADE_GOOGLE_RELAY_TOKEN` | 空 | 中继共享头 `X-Relay-Token` |
-| `GRIDTRADE_PUBLIC_URL` | 空 | 公网 HTTPS 地址，用于 OAuth redirect URI，如 `https://gt.jacklika.com` |
-| `GRIDTRADE_SECURE_COOKIE` | `0` | HTTPS 部署时设 `1`，Cookie 加 Secure |
-| `GRIDTRADE_SECURE_COOKIE` | `0` | 为认证 Cookie 加 `Secure`（仅 HTTPS） |
-| `GRIDTRADE_CORS_ORIGINS` | localhost:5173 | 逗号分隔的开发源 |
+| `BINANCETRADE_HOST` | `127.0.0.1` | 监听地址（局域网使用设 `0.0.0.0`） |
+| `BINANCETRADE_PORT` | `8000` | HTTP 端口 |
+| `BINANCETRADE_TOKEN` | 自动生成 | 覆盖令牌，不再读取 `var/token` |
+| `BINANCETRADE_DATA` | `research/data` | Parquet 数据集目录 |
+| `BINANCETRADE_VAR` | `var` | SQLite 数据库、令牌、任务产物 |
+| `BINANCETRADE_WEB` | `web/dist` | 构建后的 SPA |
+| `BINANCETRADE_SYMBOL` | `GOOGLUSDT` | 默认交易对 |
+| `BINANCETRADE_AUTORUN` | `1` | 启动时把上一进程遗留的排队/运行中任务标记为失败 |
+| `BINANCETRADE_MARKET_LIVE` | `1` | 是否访问 Binance 实时行情；服务器出网被墙时设 `0`，否则每请求会等待连接超时 |
+| `BINANCETRADE_PROXY` | 空 | 访问 Binance 的代理（`http://host:port` 或 `socks5://host:port`），需能 CONNECT 到 443 |
+| `BINANCETRADE_GOOGLE_RELAY` | 空 | 东京 Google OAuth 中继地址，如 `http://10.66.0.2:8101` |
+| `BINANCETRADE_GOOGLE_RELAY_TOKEN` | 空 | 中继共享头 `X-Relay-Token` |
+| `BINANCETRADE_PUBLIC_URL` | 空 | 公网 HTTPS 地址，用于 OAuth redirect URI，如 `https://gt.jacklika.com` |
+| `BINANCETRADE_SECURE_COOKIE` | `0` | HTTPS 部署时设 `1`，Cookie 加 Secure |
+| `BINANCETRADE_SECURE_COOKIE` | `0` | 为认证 Cookie 加 `Secure`（仅 HTTPS） |
+| `BINANCETRADE_CORS_ORIGINS` | localhost:5173 | 逗号分隔的开发源 |
 
 也可以把配置写在仓库根目录的 `.env`（已 gitignore，真实环境变量优先）：
 
 ```bash
 cp .env.example .env
-# 编辑 GRIDTRADE_TOKEN、GRIDTRADE_HOST、模拟盘参数等，然后重启服务
+# 编辑 BINANCETRADE_TOKEN、BINANCETRADE_HOST、模拟盘参数等，然后重启服务
 ```
 
 模拟盘相关变量：
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `GRIDTRADE_PAPER_ENABLED` | `0` | 是否启用实时模拟盘 |
-| `GRIDTRADE_PAPER_AUTOSTART` | `0` | 服务启动后自动开始/恢复模拟盘 |
-| `GRIDTRADE_PAPER_SYMBOLS` | `SKHY_USDT,SPCX_USDT,GOOGL_USDT,AMGN_USDT` | Binance USDT 永续代码（下划线自动兼容成 `GOOGLUSDT`） |
-| `GRIDTRADE_PAPER_CAPITAL` | `10000` | 纸面本金（USDT） |
-| `GRIDTRADE_PAPER_LEVERAGE` | `2` | 总名义 / 本金 |
-| `GRIDTRADE_PAPER_SPACING_BP` | `60` | 网格间距（bp） |
-| `GRIDTRADE_PAPER_LEVELS` | `20` | 单边最大格数 |
-| `GRIDTRADE_PAPER_STOP_DD_PCT` | `10` | 回撤止损（0 关闭） |
-| `GRIDTRADE_PAPER_MAKER_FEE_BP` | `2` | 挂单费率 |
-| `GRIDTRADE_PAPER_TAKER_FEE_BP` | `5` | 吃单费率 |
-| `GRIDTRADE_PAPER_POLL_SECONDS` | `3` | 行情轮询间隔 |
+| `BINANCETRADE_PAPER_ENABLED` | `0` | 是否启用实时模拟盘 |
+| `BINANCETRADE_PAPER_AUTOSTART` | `0` | 服务启动后自动开始/恢复模拟盘 |
+| `BINANCETRADE_PAPER_SYMBOLS` | `SKHY_USDT,SPCX_USDT,GOOGL_USDT,AMGN_USDT` | Binance USDT 永续代码（下划线自动兼容成 `GOOGLUSDT`） |
+| `BINANCETRADE_PAPER_CAPITAL` | `10000` | 纸面本金（USDT） |
+| `BINANCETRADE_PAPER_LEVERAGE` | `2` | 总名义 / 本金 |
+| `BINANCETRADE_PAPER_SPACING_BP` | `60` | 网格间距（bp） |
+| `BINANCETRADE_PAPER_LEVELS` | `20` | 单边最大格数 |
+| `BINANCETRADE_PAPER_STOP_DD_PCT` | `10` | 回撤止损（0 关闭） |
+| `BINANCETRADE_PAPER_MAKER_FEE_BP` | `2` | 挂单费率 |
+| `BINANCETRADE_PAPER_TAKER_FEE_BP` | `5` | 吃单费率 |
+| `BINANCETRADE_PAPER_POLL_SECONDS` | `3` | 行情轮询间隔 |
 
 实盘/账户变量（2026-11-18 起 Gate Key 已全部移除，使用 Binance 东京执行节点）：
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `GRIDTRADE_BINANCE_NODE_URL` | 空 | 东京执行节点 `http://10.66.0.2:8100`；`#/live`、`#/binance` 数据来源 |
-| `GRIDTRADE_PAPER_SOURCE` | `binance` | 模拟盘公开行情：`binance`（经节点）或 `gate`（旧兼容） |
-| `GRIDTRADE_PAPER_SYMBOLS` | 四个标的 | Binance 合约代码（下划线兼容） |
-| `GRIDTRADE_ENV_FILE` | 自动 | 指定 `.env` 路径（工作目录不是部署根时使用） |
+| `BINANCETRADE_BINANCE_NODE_URL` | 空 | 东京执行节点 `http://10.66.0.2:8100`；`#/live`、`#/binance` 数据来源 |
+| `BINANCETRADE_PAPER_SOURCE` | `binance` | 模拟盘公开行情：`binance`（经节点）或 `gate`（旧兼容） |
+| `BINANCETRADE_PAPER_SYMBOLS` | 四个标的 | Binance 合约代码（下划线兼容） |
+| `BINANCETRADE_ENV_FILE` | 自动 | 指定 `.env` 路径（工作目录不是部署根时使用） |
 
 > Gate API Key/Secret 已从服务器 `.env` 和后台移除；Gate 私有实盘代码仅作历史保留，不再启用。
 
 在 localhost 之外暴露面板：
 
-- 局域网 / Tailscale：`GRIDTRADE_HOST=0.0.0.0`，然后访问 `http://<host>:8000`。
-- 公网：放在 HTTPS 隧道或反向代理之后，并设置 `GRIDTRADE_SECURE_COOKIE=1`。
+- 局域网 / Tailscale：`BINANCETRADE_HOST=0.0.0.0`，然后访问 `http://<host>:8000`。
+- 公网：放在 HTTPS 隧道或反向代理之后，并设置 `BINANCETRADE_SECURE_COOKIE=1`。
   只有私有网络才适合直接使用明文 HTTP。
 
 ## 页面
@@ -200,7 +200,7 @@ cp .env.example .env
 
 抓取需要能访问 `fapi.binance.com`（服务器出口被墙，通常在本地抓好后上传
 `research/data/`）。切换交易对后，总览、行情、策略、回测、订单、持仓、风控、数据质量
-都会使用所选合约；选择记忆在 `localStorage['gridtrade.symbol']`。
+都会使用所选合约；选择记忆在 `localStorage['binancetrade.symbol']`。
 
 任务在两个工作线程上运行，进度写入 SQLite，可在分块之间取消。对于固定的数据集与
 参数组合，回放结果是确定性的。
@@ -210,8 +210,8 @@ cp .env.example .env
 APK 不使用 Gradle 构建：`aapt2 -> javac (release 17) -> d8 -> zip -> zipalign -> apksigner`。
 
 ```bash
-./apk/build.sh                    # -> apk/gridtrade.apk
-adb install -r apk/gridtrade.apk
+./apk/build.sh                    # -> apk/binancetrade.apk
+adb install -r apk/binancetrade.apk
 ```
 
 部分 OPPO/OnePlus 机型会在 `adb install` 时卡在安装引导，可改用
@@ -219,7 +219,7 @@ adb install -r apk/gridtrade.apk
 
 **APK v0.3.1 默认 Google 登录**：构建时读取 `apk/.env`（gitignore）写入服务器地址；
 `TOKEN` 留空时首次启动显示登录页。点击 Google 会打开系统浏览器完成标准 OAuth，授权后通过
-`gridtrade://oauth?code=...` 深链回 App，App 用一次性 code 换取 WebView Cookie。
+`binancetrade://oauth?code=...` 深链回 App，App 用一次性 code 换取 WebView Cookie。
 
 ```bash
 cp apk/.env.example apk/.env
@@ -236,7 +236,7 @@ cp apk/.env.example apk/.env
 - 只改 Web UI 不需要重建 APK：Activity 从服务端加载 `web/dist`。只有 Java、
   manifest、资源或 `apk/.env` 变更才需要重建 APK。
 
-- `apk/gridtrade.jks` 是本地生成的密钥库（口令 `gridtrade`），仅用于侧载——
+- `apk/binancetrade.jks` 是本地生成的密钥库（口令 `binancetrade`），仅用于侧载——
   分发前请用自己的密钥重新签名。
 
 验收截图（模拟器，`font_scale 1.3`，density 480）：

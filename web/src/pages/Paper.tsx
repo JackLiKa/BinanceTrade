@@ -381,7 +381,7 @@ export function Paper() {
       <Card>
         <CardHead
           title="参数"
-          hint="修改后点“重置账户”生效（清空成交与权益历史，按当前标记价重新锚定全部标的）。标的列表由服务器 .env 的 GRIDTRADE_PAPER_SYMBOLS 控制。"
+          hint="修改后点“重置账户”生效（清空成交与权益历史，按当前标记价重新锚定全部标的）。标的列表由服务器 .env 的 BINANCETRADE_PAPER_SYMBOLS 控制。"
           right={<Badge tone="neutral">共享保证金</Badge>}
         />
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">

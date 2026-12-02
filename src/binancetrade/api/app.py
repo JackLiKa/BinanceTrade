@@ -1,7 +1,7 @@
 """FastAPI application: research jobs, market data and the built SPA.
 
 Security model is deliberately small: one access token, kept in ``var/token``
-(or ``GRIDTRADE_TOKEN``), sent as a Bearer header, an ``X-API-Token`` header,
+(or ``BINANCETRADE_TOKEN``), sent as a Bearer header, an ``X-API-Token`` header,
 or the httpOnly ``gt_token`` cookie set by the login endpoint. The WebSocket
 additionally accepts ``?token=`` because browsers cannot set headers on it.
 """
@@ -83,7 +83,7 @@ MODES = {
     },
 }
 
-log = logging.getLogger("gridtrade.api")
+log = logging.getLogger("binancetrade.api")
 
 
 class ResearchRequest(BaseModel):
@@ -280,7 +280,7 @@ class AdminPasswordRequest(BaseModel):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    store = Store(settings.var_dir / "gridtrade.db")
+    store = Store(settings.var_dir / "binancetrade.db")
     live = LiveMarket(
         enabled=settings.market_live,
         proxy=settings.proxy,
@@ -320,11 +320,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log.warning("recovered %s stale run(s) from previous process", recovered)
         jobs.start()
         paper.autostart()
-        if trading is not None and os.environ.get("GRIDTRADE_TRADE_AUTORUN", "0").strip().lower() in {"1", "true", "yes"}:
+        if trading is not None and os.environ.get("BINANCETRADE_TRADE_AUTORUN", "0").strip().lower() in {"1", "true", "yes"}:
             trading.start()
         symbols = service.symbols()
         log.info(
-            "gridtrade api up: data=%s symbols=%s web=%s",
+            "binancetrade api up: data=%s symbols=%s web=%s",
             settings.data_dir,
             ",".join(symbols) or "none",
             settings.web_dir if settings.web_dir.exists() else "not built",
@@ -340,7 +340,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await live.close()
 
     app = FastAPI(
-        title="Gridtrade Research API",
+        title="Binancetrade Research API",
         version=VERSION,
         lifespan=lifespan,
         docs_url="/api/docs",
@@ -732,7 +732,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return oauth_error_redirect(request, "panel", f"{email} 不在允许名单中")
         if result.get("app"):
             code = google_store.create_code(email)
-            return RedirectResponse(f"gridtrade://oauth?code={code}", status_code=302)
+            return RedirectResponse(f"binancetrade://oauth?code={code}", status_code=302)
         panel_token = google_store.create_session(email)
         response = RedirectResponse(target, status_code=302)
         response.set_cookie(
@@ -1186,7 +1186,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if node_client is None:
             raise HTTPException(
                 status_code=503,
-                detail="未配置 Binance 执行节点（GRIDTRADE_BINANCE_NODE_URL）",
+                detail="未配置 Binance 执行节点（BINANCETRADE_BINANCE_NODE_URL）",
             )
         return node_client
 

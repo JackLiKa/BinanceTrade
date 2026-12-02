@@ -8,7 +8,7 @@ import json
 import httpx
 import pytest
 
-from gridtrade.api.live import LiveMarket
+from binancetrade.api.live import LiveMarket
 
 
 def node_market(handler) -> LiveMarket:

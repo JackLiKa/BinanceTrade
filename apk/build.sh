@@ -27,8 +27,8 @@ else
   exit 1
 fi
 OUT="$HERE/build"
-APK="$HERE/gridtrade.apk"
-KEYSTORE="$HERE/gridtrade.jks"
+APK="$HERE/binancetrade.apk"
+KEYSTORE="$HERE/binancetrade.jks"
 VERSION_CODE="${VERSION_CODE:-9}"
 VERSION_NAME="${VERSION_NAME:-0.3.5}"
 
@@ -54,7 +54,7 @@ if [ ! -f "$PLATFORM" ]; then
 fi
 
 rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen/com/gridtrade/panel"
+mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen/com/binancetrade/panel"
 
 # Build-time config: apk/.env (gitignored) -> BuildConfig.java
 ENV_FILE="$HERE/.env"
@@ -68,8 +68,8 @@ SERVER_URL="${SERVER_URL:-http://10.0.2.2:8000}"
 TOKEN_VALUE="${TOKEN:-}"
 SERVER_URL="${SERVER_URL%\"}"; SERVER_URL="${SERVER_URL#\"}"
 TOKEN_VALUE="${TOKEN_VALUE%\"}"; TOKEN_VALUE="${TOKEN_VALUE#\"}"
-cat > "$OUT/gen/com/gridtrade/panel/BuildConfig.java" <<JAVA
-package com.gridtrade.panel;
+cat > "$OUT/gen/com/binancetrade/panel/BuildConfig.java" <<JAVA
+package com.binancetrade.panel;
 
 final class BuildConfig {
     static final String DEFAULT_SERVER = "$SERVER_URL";
@@ -125,7 +125,7 @@ if [ ! -f "$KEYSTORE" ]; then
     -validity 10000 \
     -storepass gridtrade \
     -keypass gridtrade \
-    -dname "CN=Gridtrade, OU=Research, O=Local, S=Local, C=US" >/dev/null 2>&1
+    -dname "CN=Binancetrade, OU=Research, O=Local, S=Local, C=US" >/dev/null 2>&1
 fi
 
 echo "== sign"

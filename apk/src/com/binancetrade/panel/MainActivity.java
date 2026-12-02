@@ -1,4 +1,4 @@
-package com.gridtrade.panel;
+package com.binancetrade.panel;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -40,8 +40,8 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 public class MainActivity extends Activity {
-    private static final String TAG = "Gridtrade";
-    private static final String PREFS = "gridtrade";
+    private static final String TAG = "Binancetrade";
+    private static final String PREFS = "binancetrade";
     private static final String DEFAULT_SERVER = BuildConfig.DEFAULT_SERVER;
     private static final String DEFAULT_TOKEN = BuildConfig.DEFAULT_TOKEN;
 
@@ -100,7 +100,7 @@ public class MainActivity extends Activity {
     private String oauthCodeFrom(Intent intent) {
         if (intent == null) return "";
         Uri data = intent.getData();
-        if (data == null || !"gridtrade".equals(data.getScheme()) || !"oauth".equals(data.getHost())) {
+        if (data == null || !"binancetrade".equals(data.getScheme()) || !"oauth".equals(data.getHost())) {
             return "";
         }
         String code = data.getQueryParameter("code");
@@ -142,14 +142,14 @@ public class MainActivity extends Activity {
         body.setPadding(dp(24), dp(36), dp(24), dp(32));
         scroll.addView(body, new ScrollView.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
-        TextView brand = text("GRIDTRADE", 11, ACCENT, Typeface.BOLD);
+        TextView brand = text("BINANCETRADE", 11, ACCENT, Typeface.BOLD);
         brand.setLetterSpacing(0.18f);
         add(body, brand, 0, 0);
 
         add(body, text("量化研究终端", 25, INK, Typeface.BOLD), 0, 10);
 
         TextView blurb = text(
-                "连接你的 gridtrade 服务端，运行回放、参数扫描与前向滚动研究。"
+                "连接你的 binancetrade 服务端，运行回放、参数扫描与前向滚动研究。"
                         + "仅支持研究与模拟盘 \u2014 实盘交易在 API 层保持锁定。",
                 12.5f, MUTED, Typeface.NORMAL);
         blurb.setLineSpacing(0, 1.35f);
@@ -303,7 +303,7 @@ public class MainActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         settings.setSupportMultipleWindows(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
-        settings.setUserAgentString(settings.getUserAgentString() + " GridtradeShell/0.3.4");
+        settings.setUserAgentString(settings.getUserAgentString() + " BinancetradeShell/0.3.4");
         // The panel ships frequently; never serve a stale SPA bundle from WebView cache.
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         webView.clearCache(true);
@@ -394,12 +394,12 @@ public class MainActivity extends Activity {
     private void syncToken() {
         if (webView == null) return;
         webView.evaluateJavascript(
-                "(function(){try{return localStorage.getItem('gridtrade.token')||'';}catch(e){return '';}})()",
+                "(function(){try{return localStorage.getItem('binancetrade.token')||'';}catch(e){return '';}})()",
                 value -> {
                     String current = decode(value);
                     if (!injectedToken.isEmpty() && !injectedToken.equals(current) && !tokenPushed) {
                         tokenPushed = true;
-                        String js = "try{localStorage.setItem('gridtrade.token', "
+                        String js = "try{localStorage.setItem('binancetrade.token', "
                                 + JSONObject.quote(injectedToken) + ");}catch(e){}";
                         webView.evaluateJavascript(js, null);
                         webView.reload();
@@ -459,7 +459,7 @@ public class MainActivity extends Activity {
         final String address = configured.isEmpty() ? DEFAULT_SERVER : configured;
         if (current != null) {
             current.evaluateJavascript(
-                    "try{localStorage.removeItem('gridtrade.token');}catch(e){}",
+                    "try{localStorage.removeItem('binancetrade.token');}catch(e){}",
                     value -> showPanel(address, ""));
         } else {
             showPanel(address, "");

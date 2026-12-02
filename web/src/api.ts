@@ -662,8 +662,8 @@ export interface ResearchInput {
   auto_target_vol?: number
 }
 
-const TOKEN_KEY = 'gridtrade.token'
-const SERVER_KEY = 'gridtrade.server'
+const TOKEN_KEY = 'binancetrade.token'
+const SERVER_KEY = 'binancetrade.server'
 
 export class ApiError extends Error {
   status: number

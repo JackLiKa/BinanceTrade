@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from gridtrade.api.admin import AdminAuth, AdminError, AdminService
-from gridtrade.api.config import PaperConfig, Settings
+from binancetrade.api.admin import AdminAuth, AdminError, AdminService
+from binancetrade.api.config import PaperConfig, Settings
 
 
 class FakeStore:
@@ -97,8 +97,8 @@ def test_admin_can_update_paper_symbols_and_reset(tmp_path: Path) -> None:
     assert result["config"] is not None
     assert paper.resets[-1]["symbols"] == ["SKHY_USDT", "GOOGL_USDT"]
     text = (tmp_path / ".env").read_text(encoding="utf-8")
-    assert "GRIDTRADE_PAPER_SYMBOLS=SKHY_USDT,GOOGL_USDT" in text
-    assert "GRIDTRADE_PAPER_CAPITAL=5000.0" in text
+    assert "BINANCETRADE_PAPER_SYMBOLS=SKHY_USDT,GOOGL_USDT" in text
+    assert "BINANCETRADE_PAPER_CAPITAL=5000.0" in text
 
 
 def test_token_rotation_updates_var_and_env(tmp_path: Path) -> None:
@@ -106,5 +106,5 @@ def test_token_rotation_updates_var_and_env(tmp_path: Path) -> None:
     result = service.rotate_token()
     token = result["token"]
     assert (tmp_path / "var" / "token").read_text(encoding="utf-8").strip() == token
-    assert f"GRIDTRADE_TOKEN={token}" in (tmp_path / ".env").read_text(encoding="utf-8")
+    assert f"BINANCETRADE_TOKEN={token}" in (tmp_path / ".env").read_text(encoding="utf-8")
     assert service.settings.token == token

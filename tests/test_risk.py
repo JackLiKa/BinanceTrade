@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from gridtrade.domain.models import OrderStatus, Side
-from gridtrade.risk.limits import DrawdownGuard, RiskEngine, RiskLimits
+from binancetrade.domain.models import OrderStatus, Side
+from binancetrade.risk.limits import DrawdownGuard, RiskEngine, RiskLimits
 
 from conftest import T0
 

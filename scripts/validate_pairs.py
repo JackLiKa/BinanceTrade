@@ -27,9 +27,9 @@ import pandas as pd
 from statsmodels.stats.multitest import multipletests
 from statsmodels.tsa.stattools import coint
 
-from gridtrade.api.config import Settings
-from gridtrade.api.pairs_paper import SECTORS
-from gridtrade.research.pairs import coint_pvalue, estimate_beta, spread_stats
+from binancetrade.api.config import Settings
+from binancetrade.api.pairs_paper import SECTORS
+from binancetrade.research.pairs import coint_pvalue, estimate_beta, spread_stats
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "var" / "pairs_validation"
@@ -236,14 +236,14 @@ def select_params(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="https://bt.jacklika.com")
-    parser.add_argument("--token", default=os.environ.get("GRIDTRADE_TOKEN", ""))
+    parser.add_argument("--token", default=os.environ.get("BINANCETRADE_TOKEN", ""))
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--source", choices=("binance", "us"), default="binance")
     parser.add_argument("--min-days", type=int, default=120)
     parser.add_argument("--train-frac", type=float, default=0.6)
     args = parser.parse_args()
     if not args.token:
-        raise SystemExit("set GRIDTRADE_TOKEN or pass --token")
+        raise SystemExit("set BINANCETRADE_TOKEN or pass --token")
     settings = Settings()
     symbols = list(settings.pair_symbols)
     print("symbols", len(symbols))

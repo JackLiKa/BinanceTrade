@@ -82,7 +82,7 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# environment helpers (same semantics as gridtrade.api.config)
+# environment helpers (same semantics as binancetrade.api.config)
 # ---------------------------------------------------------------------------
 
 

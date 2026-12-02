@@ -37,7 +37,7 @@ interface AppState {
 }
 
 const AppContext = createContext<AppState | null>(null)
-const SYMBOL_KEY = 'gridtrade.symbol'
+const SYMBOL_KEY = 'binancetrade.symbol'
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null)

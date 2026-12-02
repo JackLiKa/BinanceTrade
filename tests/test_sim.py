@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from gridtrade.domain.models import Order, OrderStatus, OrderType, Side, TimeInForce
-from gridtrade.execution.simulated import SimExecution, SimFees
+from binancetrade.domain.models import Order, OrderStatus, OrderType, Side, TimeInForce
+from binancetrade.execution.simulated import SimExecution, SimFees
 
 from conftest import FILTERS, make_bar
 

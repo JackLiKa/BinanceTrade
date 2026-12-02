@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gridtrade.domain.models import (
+from binancetrade.domain.models import (
     BrokerOrder,
     BrokerSnapshot,
     OrderIntent,
@@ -10,10 +10,10 @@ from gridtrade.domain.models import (
     Side,
     TimeInForce,
 )
-from gridtrade.execution.oms import OMS, SyncReport
-from gridtrade.execution.simulated import SimExecution, SimFees
-from gridtrade.risk.limits import RiskEngine, RiskLimits
-from gridtrade.strategy.base import StrategyContext
+from binancetrade.execution.oms import OMS, SyncReport
+from binancetrade.execution.simulated import SimExecution, SimFees
+from binancetrade.risk.limits import RiskEngine, RiskLimits
+from binancetrade.strategy.base import StrategyContext
 
 from conftest import FILTERS, T0, make_bar
 

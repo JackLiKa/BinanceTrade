@@ -208,16 +208,16 @@ class AdminService:
             if not symbols:
                 raise AdminError("至少需要一个标的")
             overrides["symbols"] = symbols
-            updates["GRIDTRADE_PAPER_SYMBOLS"] = ",".join(symbols)
+            updates["BINANCETRADE_PAPER_SYMBOLS"] = ",".join(symbols)
         for field, env in (
-            ("capital", "GRIDTRADE_PAPER_CAPITAL"),
-            ("leverage", "GRIDTRADE_PAPER_LEVERAGE"),
-            ("spacing_bp", "GRIDTRADE_PAPER_SPACING_BP"),
-            ("levels", "GRIDTRADE_PAPER_LEVELS"),
-            ("stop_dd_pct", "GRIDTRADE_PAPER_STOP_DD_PCT"),
-            ("maker_fee_bp", "GRIDTRADE_PAPER_MAKER_FEE_BP"),
-            ("taker_fee_bp", "GRIDTRADE_PAPER_TAKER_FEE_BP"),
-            ("poll_seconds", "GRIDTRADE_PAPER_POLL_SECONDS"),
+            ("capital", "BINANCETRADE_PAPER_CAPITAL"),
+            ("leverage", "BINANCETRADE_PAPER_LEVERAGE"),
+            ("spacing_bp", "BINANCETRADE_PAPER_SPACING_BP"),
+            ("levels", "BINANCETRADE_PAPER_LEVELS"),
+            ("stop_dd_pct", "BINANCETRADE_PAPER_STOP_DD_PCT"),
+            ("maker_fee_bp", "BINANCETRADE_PAPER_MAKER_FEE_BP"),
+            ("taker_fee_bp", "BINANCETRADE_PAPER_TAKER_FEE_BP"),
+            ("poll_seconds", "BINANCETRADE_PAPER_POLL_SECONDS"),
         ):
             if payload.get(field) is not None:
                 value = float(payload[field]) if field != "levels" else int(payload[field])
@@ -251,7 +251,7 @@ class AdminService:
         token_path = self.settings.var_dir / "token"
         token_path.write_text(token + "\n", encoding="utf-8")
         token_path.chmod(0o600)
-        write_env_file(self.settings.env_path, {"GRIDTRADE_TOKEN": token})
+        write_env_file(self.settings.env_path, {"BINANCETRADE_TOKEN": token})
         self.settings.token = token
         self.store.audit("admin.token_rotate", "rotated")
         return {"token": token}

@@ -1,7 +1,7 @@
 """Research CLI: dataset quality, replay, walk-forward and a small sweep.
 
-    PYTHONPATH=src .venv/bin/python -m gridtrade.research.cli dataset --symbol GOOGLUSDT
-    PYTHONPATH=src .venv/bin/python -m gridtrade.research.cli replay --spacing-bp 120 --levels 30
+    PYTHONPATH=src .venv/bin/python -m binancetrade.research.cli dataset --symbol GOOGLUSDT
+    PYTHONPATH=src .venv/bin/python -m binancetrade.research.cli replay --spacing-bp 120 --levels 30
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def _print_walkforward(dataset: Dataset, params: ResearchParams, min_days: int) 
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="gridtrade")
+    ap = argparse.ArgumentParser(prog="binancetrade")
     ap.add_argument("--data-dir", default=str(DEFAULT_DATA))
     sub = ap.add_subparsers(dest="cmd", required=True)
 

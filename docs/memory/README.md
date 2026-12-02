@@ -12,7 +12,7 @@
 | 项 | 值 |
 | --- | --- |
 | 是什么 | 单用户的**网格交易研究与面板系统**：FastAPI 单体 + React SPA + Android WebView 壳 |
-| 代码量 | Python `src/gridtrade` 约 5,400 行；前端 `web/src` 约 7,100 行；`MainActivity.java` 538 行 |
+| 代码量 | Python `src/binancetrade` 约 5,400 行；前端 `web/src` 约 7,100 行；`MainActivity.java` 538 行 |
 | 页面 | **12 条 hash 路由** + 独立管理后台 `/admin` + Swagger `/api/docs` + `/ws` |
 | 接口 | **46 个路由装饰器** = 45 条 HTTP（43 进 OpenAPI：44 path / 45 operation）+ 1 条 WebSocket |
 | 测试 | pytest **182 项**（含 Google 标准/设备流/后台权限 8 项；POSIX 全绿） |
@@ -87,7 +87,7 @@ python3.12 -m venv .venv
 
 #    Windows 副本的最小做法（已实测）：不装包也能跑，因为 pyproject 设了 pythonpath=["src"]
 #    python -m pytest
-#    $env:PYTHONPATH="src"; python -m gridtrade.api
+#    $env:PYTHONPATH="src"; python -m binancetrade.api
 
 # 3) 行情数据（仓库不含；需要能访问 fapi.binance.com 的网络）
 .venv/bin/python research/fetch.py --symbol GOOGLUSDT
@@ -97,7 +97,7 @@ pnpm --dir web install --frozen-lockfile
 pnpm --dir web build          # 内含 tsc --noEmit
 
 # 5) 启动
-.venv/bin/python -m gridtrade.api
+.venv/bin/python -m binancetrade.api
 # 浏览器 http://127.0.0.1:8000 ，令牌在 var/token（首次启动自动生成，32 字符）
 ```
 
@@ -107,9 +107,9 @@ pnpm --dir web build          # 内含 tsc --noEmit
 
 ## 5. 五条"动手前必须知道"
 
-1. **令牌 = 全权限**。泄露就删 `var/token` 重启（自动生成新令牌），或设 `GRIDTRADE_TOKEN`；轮换后旧浏览器/APK 会话失效。Google 登录单独走 `var/auth.db` 白名单，与令牌并存。
-2. **实盘默认锁死**。`GRIDTRADE_LIVE_TRADING=0` 时不会发出任何真实订单；写接口返回 **409（未启用/未配置）/ 403（已启用未解锁）**。不要为了"测试"把它打开。
-3. **`var/` 不可再生**。`gridtrade.db`（任务历史）、`paper.db`（模拟盘账户）、`admin.db`（后台账号）、`token` 都在里面；rsync `--delete` 或清理时**必须排除 `var/`**。
+1. **令牌 = 全权限**。泄露就删 `var/token` 重启（自动生成新令牌），或设 `BINANCETRADE_TOKEN`；轮换后旧浏览器/APK 会话失效。Google 登录单独走 `var/auth.db` 白名单，与令牌并存。
+2. **实盘默认锁死**。`BINANCETRADE_LIVE_TRADING=0` 时不会发出任何真实订单；写接口返回 **409（未启用/未配置）/ 403（已启用未解锁）**。不要为了"测试"把它打开。
+3. **`var/` 不可再生**。`binancetrade.db`（任务历史）、`paper.db`（模拟盘账户）、`admin.db`（后台账号）、`token` 都在里面；rsync `--delete` 或清理时**必须排除 `var/`**。
 4. **不构建前端就没有页面**。后端只托管 `web/dist`；改完前端必须 `pnpm --dir web build`，APK 用户还要强刷。
 5. **别再在分钟级网格上找 edge**。60+ 组参数扫过，结论是负期望（[09](09-策略研究结论.md)）。要改策略先读 §9 的边界。
 
@@ -122,7 +122,7 @@ pnpm --dir web build          # 内含 tsc --noEmit
 | 面板 / Panel | 本项目的 Web SPA（12 条 hash 路由），也泛指整个系统 |
 | 后台 / `/admin` | 与面板令牌分离的独立管理页（账号密码 + PBKDF2 + `gt_admin` Cookie） |
 | 研究 / research | 回测与数据相关功能（replay / walkforward / sweep、数据集、数据质量） |
-| 任务 / run | 一次回放、前向滚动或参数扫描；异步执行，状态在 `var/gridtrade.db` |
+| 任务 / run | 一次回放、前向滚动或参数扫描；异步执行，状态在 `var/binancetrade.db` |
 | 产物 / artifact | 任务完成后写入 SQLite 的 JSON 结果（权益曲线、成交、月度行等），仅 `succeeded` 可取 |
 | 模拟盘 / paper | 实时组合网格纸面交易，Gate 公开行情，状态在 `var/paper.db` |
 | 实盘 / live | Gate USDT 永续真实账户；只读分析可用，下单默认锁定 |
@@ -174,7 +174,7 @@ pnpm --dir web build          # 内含 tsc --noEmit
 ## 8. 仓库结构（速查）
 
 ```
-src/gridtrade/          # 领域、策略、执行、风控、研究、API（api/ 内含 paper/live_gate/admin）
+src/binancetrade/          # 领域、策略、执行、风控、研究、API（api/ 内含 paper/live_gate/admin）
 web/                    # React 19 + Vite 6 + Tailwind 4 SPA；public/admin/index.html 是后台页
 apk/                    # 无 Gradle 的 Android 构建：manifest、单 Activity、build.sh、预编译 apk
 research/               # fetch.py（抓数据）、backtest.py（旧版脚本，仅历史参考）

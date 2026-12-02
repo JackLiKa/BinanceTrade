@@ -24,7 +24,7 @@
 ## 2. 实现
 
 ### 2.1 认证服务
-- `src/gridtrade/api/tw_auth.py`：`TwAuthStore`（`var/tw_auth.db`：users/pending/codes/sessions）、登录页/创建密码页 HTML。
+- `src/binancetrade/api/tw_auth.py`：`TwAuthStore`（`var/tw_auth.db`：users/pending/codes/sessions）、登录页/创建密码页 HTML。
 - 路由（挂在现有面板 FastAPI 上，nginx 内网代理）：
   - `GET /__tw_auth/login`、`POST /__tw_auth/login`
   - `GET /__tw_auth/google/start` → Google（**独立 Web 客户端**，redirect URI `https://tw.jacklika.com/__tw_auth/google/callback`，不复用 gt）
@@ -45,9 +45,9 @@
   - `/__tw_auth/` → `127.0.0.1:8000`
   - `location /` → `auth_request /__tw_auth/check`，401 跳登录；通过后 `proxy_pass http://127.0.0.1:80`（Host localhost → 默认 TradingWorkstation 站）
 - 服务器 `.env`：
-  - `GRIDTRADE_TW_PUBLIC_URL=https://tw.jacklika.com`
-  - `GRIDTRADE_TW_ALLOWED_EMAILS=040418jie@gmail.com,jacklika.business@gmail.com`
-  - `GRIDTRADE_TW_GOOGLE_CLIENT_ID` / `GRIDTRADE_TW_GOOGLE_CLIENT_SECRET`（独立 Web 客户端）
+  - `BINANCETRADE_TW_PUBLIC_URL=https://tw.jacklika.com`
+  - `BINANCETRADE_TW_ALLOWED_EMAILS=040418jie@gmail.com,jacklika.business@gmail.com`
+  - `BINANCETRADE_TW_GOOGLE_CLIENT_ID` / `BINANCETRADE_TW_GOOGLE_CLIENT_SECRET`（独立 Web 客户端）
 
 ## 3. 已验证
 

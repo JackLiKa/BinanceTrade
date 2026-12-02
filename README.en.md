@@ -1,6 +1,6 @@
-# Gridtrade Panel
+# Binancetrade Panel
 
-A single-user quant trading panel for the `gridtrade` engine: a FastAPI backend with
+A single-user quant trading panel for the `binancetrade` engine: a FastAPI backend with
 SQLite persistence and a background research queue, plus one React SPA that ships in two
 shells — a browser (desktop layout) and a WebView APK (mobile layout with bottom
 navigation).
@@ -14,8 +14,8 @@ point exists purely to make the boundary explicit.
 ## What is in the box
 
 ```
-src/gridtrade/            engine, strategy, OMS, simulated execution, research runner
-src/gridtrade/api/        FastAPI app, config, store (SQLite), job queue, live feed
+src/binancetrade/            engine, strategy, OMS, simulated execution, research runner
+src/binancetrade/api/        FastAPI app, config, store (SQLite), job queue, live feed
 web/                      React 19 + Vite 6 + Tailwind 4 SPA (hash router, 9 routes)
 apk/                      No-Gradle Android build: manifest, one Activity, build.sh
 research/                 parquet datasets, fetch script, backtest helpers
@@ -40,7 +40,7 @@ python3 -m venv .venv
 
 cd web && pnpm install && pnpm build && cd ..
 
-.venv/bin/python -m gridtrade.api
+.venv/bin/python -m binancetrade.api
 # -> http://127.0.0.1:8000  (SPA + API on the same origin)
 ```
 
@@ -49,7 +49,7 @@ The SPA is served from `web/dist`. For frontend work, run the Vite dev server in
 
 ```bash
 cd web && pnpm dev     # http://localhost:5173
-.venv/bin/python -m gridtrade.api
+.venv/bin/python -m binancetrade.api
 ```
 
 ### Sign in
@@ -67,22 +67,22 @@ Everything is environment-driven and local by default:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GRIDTRADE_HOST` | `127.0.0.1` | Bind address (set `0.0.0.0` for LAN) |
-| `GRIDTRADE_PORT` | `8000` | HTTP port |
-| `GRIDTRADE_TOKEN` | generated | Override the token instead of reading `var/token` |
-| `GRIDTRADE_DATA` | `research/data` | Parquet dataset directory |
-| `GRIDTRADE_VAR` | `var` | SQLite DB, token, run artifacts |
-| `GRIDTRADE_WEB` | `web/dist` | Built SPA |
-| `GRIDTRADE_SYMBOL` | `GOOGLUSDT` | Default symbol |
-| `GRIDTRADE_AUTORUN` | `1` | Mark runs left queued/running by a previous process as failed on boot |
-| `GRIDTRADE_SECURE_COOKIE` | `0` | Set `Secure` on the auth cookie (HTTPS only) |
-| `GRIDTRADE_CORS_ORIGINS` | localhost:5173 | Comma-separated dev origins |
+| `BINANCETRADE_HOST` | `127.0.0.1` | Bind address (set `0.0.0.0` for LAN) |
+| `BINANCETRADE_PORT` | `8000` | HTTP port |
+| `BINANCETRADE_TOKEN` | generated | Override the token instead of reading `var/token` |
+| `BINANCETRADE_DATA` | `research/data` | Parquet dataset directory |
+| `BINANCETRADE_VAR` | `var` | SQLite DB, token, run artifacts |
+| `BINANCETRADE_WEB` | `web/dist` | Built SPA |
+| `BINANCETRADE_SYMBOL` | `GOOGLUSDT` | Default symbol |
+| `BINANCETRADE_AUTORUN` | `1` | Mark runs left queued/running by a previous process as failed on boot |
+| `BINANCETRADE_SECURE_COOKIE` | `0` | Set `Secure` on the auth cookie (HTTPS only) |
+| `BINANCETRADE_CORS_ORIGINS` | localhost:5173 | Comma-separated dev origins |
 
 Exposing the panel beyond localhost:
 
-- LAN / Tailscale: `GRIDTRADE_HOST=0.0.0.0`, then open `http://<host>:8000`.
+- LAN / Tailscale: `BINANCETRADE_HOST=0.0.0.0`, then open `http://<host>:8000`.
 - Public network: put it behind an HTTPS tunnel or reverse proxy and set
-  `GRIDTRADE_SECURE_COOKIE=1`. Plain HTTP is acceptable only on a private network.
+  `BINANCETRADE_SECURE_COOKIE=1`. Plain HTTP is acceptable only on a private network.
 
 ## Pages
 
@@ -150,8 +150,8 @@ chunks. Replays are deterministic for a fixed dataset and parameter set.
 The APK is built without Gradle: `aapt2 -> javac (release 17) -> d8 -> zip -> zipalign -> apksigner`.
 
 ```bash
-./apk/build.sh                    # -> apk/gridtrade.apk
-adb install -r apk/gridtrade.apk
+./apk/build.sh                    # -> apk/binancetrade.apk
+adb install -r apk/binancetrade.apk
 ```
 
 The Activity asks for a server address and token on first launch (long-press or the
@@ -162,7 +162,7 @@ the host), and stores both in `SharedPreferences`. It also syncs the token into 
 Notes:
 
 - `minSdk 26`, `target 34`, cleartext HTTP allowed for LAN/Tailscale use.
-- `apk/gridtrade.jks` is a locally generated keystore (password `gridtrade`) for
+- `apk/binancetrade.jks` is a locally generated keystore (password `binancetrade`) for
   sideloading only — re-sign with your own key before distributing.
 - Changing only the web UI does not require an APK rebuild: the Activity loads
   `web/dist` from the server. Rebuild the APK only for Java, manifest or resource changes.

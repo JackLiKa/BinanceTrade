@@ -20,7 +20,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     // Visible in adb logcat through the native console bridge.
-    console.error('[gridtrade] render error', error.message, info.componentStack)
+    console.error('[binancetrade] render error', error.message, info.componentStack)
   }
 
   render() {

@@ -4,9 +4,9 @@ from datetime import timedelta
 
 import pytest
 
-from gridtrade.domain.models import OrderStatus
-from gridtrade.research.engine import BacktestConfig, ReplayEngine
-from gridtrade.strategy.grid import GridParams, GridStrategy
+from binancetrade.domain.models import OrderStatus
+from binancetrade.research.engine import BacktestConfig, ReplayEngine
+from binancetrade.strategy.grid import GridParams, GridStrategy
 
 from conftest import T0, gbm_rows, make_dataset
 

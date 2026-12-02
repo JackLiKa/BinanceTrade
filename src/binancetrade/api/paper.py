@@ -207,7 +207,7 @@ class NodeFeed:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             timeout=httpx.Timeout(10.0, connect=4.0),
-            headers={"User-Agent": "gridtrade/0.1 paper-node"},
+            headers={"User-Agent": "binancetrade/0.1 paper-node"},
         )
 
     @staticmethod
@@ -357,7 +357,7 @@ class PaperEngine:
     def feed(self) -> Feed:
         if self._feed is None:
             if not self.config.node_url:
-                raise RuntimeError("Binance 节点地址未配置，模拟盘需要 GRIDTRADE_BINANCE_NODE_URL")
+                raise RuntimeError("Binance 节点地址未配置，模拟盘需要 BINANCETRADE_BINANCE_NODE_URL")
             self._feed = NodeFeed(self.config.node_url)
         return self._feed
 
@@ -791,7 +791,7 @@ class PaperEngine:
         feed = self.feed()
         symbols = [s.strip().upper() for s in self.config.symbols if s.strip()]
         if not symbols:
-            raise ValueError("模拟盘未配置标的（GRIDTRADE_PAPER_SYMBOLS）")
+            raise ValueError("模拟盘未配置标的（BINANCETRADE_PAPER_SYMBOLS）")
         contracts = {symbol: feed.contract(symbol) for symbol in symbols}
         self.insurance_fund_balance = self._resolve_insurance(feed, symbols[0]) if symbols else 0.0
         rows = feed.tickers(symbols)

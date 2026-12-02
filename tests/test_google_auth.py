@@ -8,10 +8,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from gridtrade.api.admin import AdminAuth
+from binancetrade.api.admin import AdminAuth
 from urllib.parse import parse_qs, urlparse
 
-from gridtrade.api.google_auth import (
+from binancetrade.api.google_auth import (
     DEVICE_CODE_URL,
     TOKEN_URL,
     USERINFO_URL,

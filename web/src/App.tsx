@@ -29,7 +29,7 @@ function Splash() {
         <span className="absolute inset-0 animate-ping rounded-xl border border-accent/20" />
       </div>
       <div className="text-center">
-        <p className="text-[13px] font-semibold tracking-wide text-ink">Gridtrade</p>
+        <p className="text-[13px] font-semibold tracking-wide text-ink">Binancetrade</p>
         <p className="mt-1 text-[10.5px] uppercase tracking-[0.2em] text-faint">正在恢复会话</p>
       </div>
     </div>

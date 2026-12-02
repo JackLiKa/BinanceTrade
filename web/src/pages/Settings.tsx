@@ -308,7 +308,7 @@ export function Settings() {
         </Card>
 
         <Card>
-          <CardHead title="关于" hint="Gridtrade 引擎的研究终端。" />
+          <CardHead title="关于" hint="Binancetrade 引擎的研究终端。" />
           <div className="space-y-2 text-[11px] leading-relaxed text-muted">
             <div className="flex items-center gap-2">
               <Database size={12} className="text-accent" />

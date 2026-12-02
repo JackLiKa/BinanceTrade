@@ -366,7 +366,7 @@ export function Layout({ children }: { children: ReactNode }) {
             <Activity size={16} className="text-accent" />
           </div>
           <div>
-            <div className="text-[13px] font-semibold tracking-wide text-ink">Gridtrade</div>
+            <div className="text-[13px] font-semibold tracking-wide text-ink">Binancetrade</div>
             <div className="text-[10px] uppercase tracking-[0.18em] text-faint">研究终端</div>
           </div>
         </div>

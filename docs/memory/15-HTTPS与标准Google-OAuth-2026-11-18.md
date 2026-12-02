@@ -10,15 +10,15 @@
 - 域名：`jacklika.com`（Cloudflare Registrar，已 Active，自动续费）
 - 公网入口：**https://gt.jacklika.com**（Cloudflare 代理 + 命名 Tunnel）
 - 源站：广州服务器 `127.0.0.1:8000`（只监听回环，公网 8000 已关闭）
-- 隧道：Cloudflare Zero Trust → Networks → Tunnels → `gridtrade`
+- 隧道：Cloudflare Zero Trust → Networks → Tunnels → `binancetrade`
   - Replica：`VM-0-15-ubuntu`，systemd `cloudflared.service`
   - Public Hostname：`gt.jacklika.com` → `http://127.0.0.1:8000`
   - DNS 自动创建 CNAME `gt.jacklika.com → <tunnel-id>.cfargotunnel.com`
 - TLS：Cloudflare 边缘证书；源站不需要 443/证书，也不需要备案入口
 - 服务器：
-  - `GRIDTRADE_HOST=127.0.0.1`
-  - `GRIDTRADE_SECURE_COOKIE=1`
-  - `GRIDTRADE_PUBLIC_URL=https://gt.jacklika.com`
+  - `BINANCETRADE_HOST=127.0.0.1`
+  - `BINANCETRADE_SECURE_COOKIE=1`
+  - `BINANCETRADE_PUBLIC_URL=https://gt.jacklika.com`
   - ufw 已删除 8000 放行；应急入口 `ssh -L 18000:127.0.0.1:8000 wmac@81.71.71.131`
 
 > 注意：Cloudflare Tunnel 的 Token 存于服务器 `/etc/cloudflared`（root），不在仓库；轮换 Token 后需更新服务。
@@ -65,16 +65,16 @@ https://gt.jacklika.com
 - 面板 Cookie：`gt_token`，30 天，httpOnly，SameSite=Lax。
 - 后台 Cookie：`gt_admin`，12h，httpOnly，SameSite=Strict；只有 `google_users.is_admin=1` 的邮箱可进。
 - 回调错误会带 `?oauth_error=...` 回到登录页显示。
-- Google token/userinfo 请求经东京中继 `GRIDTRADE_GOOGLE_RELAY`。
+- Google token/userinfo 请求经东京中继 `BINANCETRADE_GOOGLE_RELAY`。
 
 ### 2.3 前端
 
 - `Login.tsx`：浏览器点击 Google → `location.href = /api/auth/google/web/start`；账号选择页直接出现。
 - `/admin` 登录页：同样标准 OAuth；菜单可在 `#/google` 配置 Web/TV 客户端与白名单。
-- APK（`GridtradeShell` UA）：
+- APK（`BinancetradeShell` UA）：
   1. 点击 Google → `window.open('/api/auth/google/web/start?app=1')`
   2. MainActivity `onCreateWindow` 交给系统浏览器
-  3. Google 授权后回调后端，后端生成一次性 code，302 到 `gridtrade://oauth?code=...`
+  3. Google 授权后回调后端，后端生成一次性 code，302 到 `binancetrade://oauth?code=...`
   4. MainActivity 的 intent-filter 接收深链，加载 `https://gt.jacklika.com/?oauth_code=...`
   5. Web App 调 `/api/auth/google/exchange` 换 Cookie，进入面板
 

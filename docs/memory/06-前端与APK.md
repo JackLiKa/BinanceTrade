@@ -14,7 +14,7 @@
 - `api.ts` 共 **33 个 API 方法**（`web/src/api.ts:633-775`），其中 `symbols`、`liveConfig`、`closeLivePosition` 无调用点。
 - 图表统一 lightweight-charts v5；4 个图表组件，单页最多 **2 个图表实例**（`Overview`、`Backtest` 回放、`Market`）。
 - 状态是 Context + `useState`（无 reducer）；行情走 WebSocket，断线指数退避重连（`web/src/store.tsx:126-187`）。
-- `params.ts` 只读写 `localStorage['gridtrade.params']`，**不做 URL/hash 参数序列化**（`web/src/params.ts:18-33`）。
+- `params.ts` 只读写 `localStorage['binancetrade.params']`，**不做 URL/hash 参数序列化**（`web/src/params.ts:18-33`）。
 - APK：`versionCode 5 / versionName **0.3.1** / minSdk 26 / targetSdk 34`（默认不内嵌令牌，走标准 Google OAuth + 深链回 App）；`build.sh` 用 `javac --release 17`；**无 JS 桥**（全仓无 `addJavascriptInterface`；`apk/AndroidManifest.xml:4-7`、`apk/build.sh:65`）。
 
 ## 目录
@@ -34,7 +34,7 @@
 
 ## 1. 技术栈与构建
 
-`web/package.json:1-27`：`name=gridtrade-web`、`private=true`、`version=0.1.0`、`type=module`。
+`web/package.json:1-27`：`name=binancetrade-web`、`private=true`、`version=0.1.0`、`type=module`。
 
 | 依赖 | 声明 | 锁定 | 用途与证据 |
 | --- | --- | --- | --- |
@@ -56,7 +56,7 @@
 | `preview`（`web/package.json:9`） | `vite preview` 预览 `dist`，无自定义端口 |
 | `typecheck`（`web/package.json:10`） | 仅 `tsc --noEmit` |
 
-其他：TS 配置 `target=ES2022`、`moduleResolution=bundler`、`jsx=react-jsx`、`strict=true`、`noEmit=true`（`web/tsconfig.json:3-18`）；`pnpm-workspace.yaml:1-2` 仅 `allowBuilds: esbuild: true`，无 `packages:`（不是 monorepo）。`web/index.html:2-9`：`lang=zh-CN class=dark`、`viewport-fit=cover`、`theme-color=#0B0E11`、标题 `Gridtrade · 研究终端`。
+其他：TS 配置 `target=ES2022`、`moduleResolution=bundler`、`jsx=react-jsx`、`strict=true`、`noEmit=true`（`web/tsconfig.json:3-18`）；`pnpm-workspace.yaml:1-2` 仅 `allowBuilds: esbuild: true`，无 `packages:`（不是 monorepo）。`web/index.html:2-9`：`lang=zh-CN class=dark`、`viewport-fit=cover`、`theme-color=#0B0E11`、标题 `Binancetrade · 研究终端`。
 
 ## 2. 路由与导航
 
@@ -96,7 +96,7 @@
 | --- | --- | --- | --- | --- |
 | Overview（`#/overview`） | `api.overview(symbol)` 60s；`useArtifact`→`api.artifact`（`Overview.tsx:114,117`） | `market.mark_price/change_24h_pct/high_24h/low_24h/last_funding_rate/next_funding_time/quote_volume_24h/source`；`dataset.coverage_pct/bars/start/gap_count`；`runs[].id/kind/status/summary.total_return`；`walkforward.summary.median_ret/positive_months/worst_ret/stops`⚠️；`replay.summary.*`（`Overview.tsx:153-412`） | 5 处 `navigate('backtest')`（246,333,348,364,404）；无表单 | `EquityChart`(226px+88px 回撤) ×2（230-235） |
 
-> ⚠️ **已知前后端字段名不一致（潜在显示缺陷，尚未修）**：前端读取 `walkforward.summary.median_ret / mean_ret / worst_ret / positive_months`（`web/src/api.ts:430-433`、`Overview.tsx`），但后端 `walkforward` 产物写入的键是 `mean / median / worst / positive`（`src/gridtrade/research/runner.py:132-141`）。因此这几项在界面上会显示为"—"。要修的话：统一键名（改前端类型与读取，或改后端产物），并同步 `docs/memory/03-接口参考.md` 的 artifact 结构说明。
+> ⚠️ **已知前后端字段名不一致（潜在显示缺陷，尚未修）**：前端读取 `walkforward.summary.median_ret / mean_ret / worst_ret / positive_months`（`web/src/api.ts:430-433`、`Overview.tsx`），但后端 `walkforward` 产物写入的键是 `mean / median / worst / positive`（`src/binancetrade/research/runner.py:132-141`）。因此这几项在界面上会显示为"—"。要修的话：统一键名（改前端类型与读取，或改后端产物），并同步 `docs/memory/03-接口参考.md` 的 artifact 结构说明。
 | Market（`#/market`） | `api.candles({interval,limit:500})`、`api.funding({limit:240})`（`Market.tsx:15-16`） | `candles[][t,o,h,l,c,v]`、`count/from/to`；`funding.summary.count/mean_rate/median_rate/positive_pct/annualized_pct/interval_hours/last`（`Market.tsx:26-182`） | 周期 1m/5m/15m/1h/4h/1d（10,83-95）；刷新按钮 `aria-label="刷新 K 线"`（101） | `PriceChart` 400px ×1（125）、`FundingChart` 220px ×1（154） |
 | Strategy（`#/strategy`） | 无；`snapshot.mark_price` + `loadParams()`（`Strategy.tsx:12-15`） | `preview.price/grossNotional/notionalPerLevel/grossLeverage/netProfitPerGrid/roundTripFees/stepPct/lower/upper/stopPrice/maxLossToStop/gridYieldPct`（80-108,159-163） | `ParamsForm`（39-54）；“用于回测实验室”保存并跳转（43-53）；4 条校验告警（23-27） | 无图表库；CSS 价格区间条（124-157） |
 | Backtest（`#/backtest`） | `quality`、`runs(undefined,25)` 5s、`run` 700ms、`artifact`、`submitReplay/Walkforward/Sweep`、`cancelRun`（`Backtest.tsx:503-519,575-605`） | Tab=replay/walkforward/sweep；`summary.total_return/ann_return/max_dd/sharpe/final_equity/trades/fees/funding`；月度表 `month/ret/dd/trades/fees/funding/halted`；扫描 `spacing_bp/levels/leverage/ann_return/max_dd` | 日期 `type="date"`（672,676）；快捷区间按钮（634-668）；`minDays`（682-691）；扫描三维文本（693-713）；历史选择回填（533-558）；JSON 导出（612-620） | 回放 `EquityChart`(280+100)×2（220）；前向 `CumulativeChart` 260px ×1（350）；扫描 0 |
@@ -113,7 +113,7 @@
 
 ## 4. api.ts 全量函数表
 
-`web/src/api.ts` 导出 `api` 对象（633-775）与 `ApiError/getServer/setServer/getToken/setToken/streamUrl`；`request()` 统一注入 `Authorization: Bearer <token>`、`credentials:'include'`、JSON Content-Type、401 与 `detail` 错误提取（600-627）。localStorage 键：`gridtrade.token`、`gridtrade.server`（557-558）。`streamUrl()` 生成 `/ws?token=&symbol=`（777-784）。
+`web/src/api.ts` 导出 `api` 对象（633-775）与 `ApiError/getServer/setServer/getToken/setToken/streamUrl`；`request()` 统一注入 `Authorization: Bearer <token>`、`credentials:'include'`、JSON Content-Type、401 与 `detail` 错误提取（600-627）。localStorage 键：`binancetrade.token`、`binancetrade.server`（557-558）。`streamUrl()` 生成 `/ws?token=&symbol=`（777-784）。
 
 | # | 函数 | method + path | 参数 | 返回类型 | 调用点 |
 | --- | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@
 | `session` | `Session\|null` | `refreshSession()` 成功写入（64-81） |
 | `loading` | `boolean` | 初始 true；无 token 时直接 false（83-86） |
 | `error` | `string\|null` | 会话失败写入；**全仓库无消费者读取**（76-77） |
-| `symbol` / `setSymbol` | `string` / `(s)=>void` | 初值 `localStorage['gridtrade.symbol']`（40,46）；无则用 `session.symbol`（123）；设置时写回并清空 snapshot（88-92） |
+| `symbol` / `setSymbol` | `string` / `(s)=>void` | 初值 `localStorage['binancetrade.symbol']`（40,46）；无则用 `session.symbol`（123）；设置时写回并清空 snapshot（88-92） |
 | `snapshot` | `MarketSnapshot\|null` | WS `type==='market'` 或首拉 `api.snapshot`（145-179） |
 | `connected` / `lastBeat` | `boolean` / `number` | socket 开关状态；每次行情帧更新时间戳（141-159） |
 | `refreshSession` | `()=>Promise<void>` | `api.session()` → session/killSwitch/symbol 同步 |
@@ -173,7 +173,7 @@
 | `toast` / `toasts` / `dismiss` | `(text,tone?)=>void` / `Toast[]` / `(id)=>void` | 自增 id；最多 3 条（`slice(-2)`）；5200ms 自动消失（54-62） |
 | `modes` | `Record<string,ModeInfo>` | `session?.modes ?? {}`（207） |
 
-行情链路：依赖 `[session, activeSymbol]`；先 `prime()` 拉一次 snapshot，再连接 `streamUrl(symbol)`；断线后退避 `min(15000, 1000*2^min(retry,4))` ms（2s/4s/8s/16s→封顶 15s），`onopen` 重置计数（`store.tsx:126-187`）。持久化键：`gridtrade.symbol`、`gridtrade.token`、`gridtrade.server`、`gridtrade.params`。
+行情链路：依赖 `[session, activeSymbol]`；先 `prime()` 拉一次 snapshot，再连接 `streamUrl(symbol)`；断线后退避 `min(15000, 1000*2^min(retry,4))` ms（2s/4s/8s/16s→封顶 15s），`onopen` 重置计数（`store.tsx:126-187`）。持久化键：`binancetrade.symbol`、`binancetrade.token`、`binancetrade.server`、`binancetrade.params`。
 
 ### 5.2 `hooks.ts`
 
@@ -207,7 +207,7 @@
 ### 5.4 `labels.ts` 与 `params.ts`
 
 - `labels.ts`：`AUDIT_LABELS` 11 条（服务启动/停止、登录失败/成功/退出、三类 run 入队、任务取消、紧急停止切换、设置保存），`auditLabel()` 未命中回退原 key（`web/src/labels.ts:1-17`）；使用于 `Risk.tsx:367`、`Settings.tsx:195`。
-- `params.ts`：`DEFAULT_PARAMS` 为本金 10000、间距 120bp、30 层、杠杆 0.5、无重锚、止损 0.1、maker 0.0002、taker 0.0005、滑点 0.2bp、`intrabar=false`（`web/src/params.ts:5-16`）；键 `gridtrade.params`，`loadParams` 合并默认值并 `sanitize`（数字白名单 + null 判断），`saveParams` 直接 stringify（18-33）。
+- `params.ts`：`DEFAULT_PARAMS` 为本金 10000、间距 120bp、30 层、杠杆 0.5、无重锚、止损 0.1、maker 0.0002、taker 0.0005、滑点 0.2bp、`intrabar=false`（`web/src/params.ts:5-16`）；键 `binancetrade.params`，`loadParams` 合并默认值并 `sanitize`（数字白名单 + null 判断），`saveParams` 直接 stringify（18-33）。
 - `buildPreview(price, params)`：`step=spacing_bp/10000`，`qty=capital*leverage/levels/price`，买层 `ceil(levels/2)`、卖层余数，价格按降序排序；`upper/lower`、`grossNotional`、`grossLeverage=grossNotional/capital`、`stopPrice=price*(1-stop_dd/leverage)`、`gridYieldPct`（`params.ts:88-138`）。
 - **代码中不存在** URL/hash 参数序列化：`params.ts` 不读写 `location`；`router.ts` 只解析 hash 中的路由名并丢弃 `?` 后内容（`router.ts:20`）。
 
@@ -282,7 +282,7 @@ overview 响应字段：`env_path/token_hint/default_password/admin_username`、
 ## 8.5 登录与懒加载（2026-11-18）
 
 - 登录：浏览器优先标准 Google OAuth（`/api/auth/google/web/start` → 账号选择页 → `/api/auth/google/callback`）；
-  APK 通过系统浏览器 + `gridtrade://oauth?code=` 深链回 App，再用 `/api/auth/google/exchange` 换 Cookie。
+  APK 通过系统浏览器 + `binancetrade://oauth?code=` 深链回 App，再用 `/api/auth/google/exchange` 换 Cookie。
   Device Flow 作为备用保留；`AppProvider` 启动时始终请求 `/api/session`。
 - 静态令牌登录保留在登录页“使用访问令牌登录（备用）”。
 - 懒加载：`Market` 首屏 180 根 K 线 + “加载更多”；资金费历史/套息快照在滚动进入视口后才请求/渲染；
@@ -292,7 +292,7 @@ overview 响应字段：`env_path/token_hint/default_password/admin_username`、
 
 ## 8.6 APK 移动端布局（2026-11-18）
 
-APK 通过 UA `GridtradeShell` 识别，使用专用导航：
+APK 通过 UA `BinancetradeShell` 识别，使用专用导航：
 
 - 首页默认 `#/market`（行情）
 - 底部 5 项：首页（行情） / 实盘 / 模拟盘 / Binance / 数据（数据面板 = `#/overview`）
@@ -307,7 +307,7 @@ APK 通过 UA `GridtradeShell` 识别，使用专用导航：
 
 | 项 | 值 | 行 |
 | --- | --- | --- |
-| 包名 | `com.gridtrade.panel` | 3 |
+| 包名 | `com.binancetrade.panel` | 3 |
 | `versionCode` / `versionName` | `1` / `0.1.0` | 4-5 |
 | `minSdkVersion` / `targetSdkVersion` | `26` / `34` | 7 |
 | 权限 | `INTERNET`、`ACCESS_NETWORK_STATE` | 9-10 |
@@ -321,15 +321,15 @@ APK 通过 UA `GridtradeShell` 识别，使用专用导航：
 | 预检（15-24） | `aapt2/d8/zipalign/apksigner` 必须可执行，`$PLATFORM` 必须存在 | 缺失即退出 |
 | 清目录（26-27） | 删 `build/`，建 `classes/dex/gen` | 工作目录 |
 | `.env` 注入（29-40） | 若 `apk/.env` 存在：`set -a; . "$ENV_FILE"`；`SERVER_URL` 默认 `http://10.0.2.2:8000`、`TOKEN` 默认空；去掉首尾双引号 | 构建变量 |
-| 生成 `BuildConfig`（41-50） | heredoc 写 `build/gen/com/gridtrade/panel/BuildConfig.java`：`final class BuildConfig`、`static final String DEFAULT_SERVER`、`static final String DEFAULT_TOKEN` | 编译源 |
+| 生成 `BuildConfig`（41-50） | heredoc 写 `build/gen/com/binancetrade/panel/BuildConfig.java`：`final class BuildConfig`、`static final String DEFAULT_SERVER`、`static final String DEFAULT_TOKEN` | 编译源 |
 | 资源编译（53） | `aapt2 compile --dir res -o res.zip` | `res.zip` |
 | 资源链接（54-62） | `aapt2 link -o unsigned.apk -I $PLATFORM --manifest AndroidManifest.xml res.zip --min-sdk-version 26 --target-sdk-version 34 --version-code 1 --version-name 0.1.0` | `unsigned.apk` |
 | Java 编译（64-66） | `javac --release 17 -Xlint:-options -classpath $PLATFORM -d classes $(find src gen -name '*.java')` | `.class`（Java 17 字节码） |
 | Dex（68-70） | `d8 --lib $PLATFORM --min-api 26 --output dex …` | `classes.dex` |
 | 合并（72-73） | `cp unsigned.apk unaligned.apk`；在 `dex/` 内 `zip -q unaligned.apk classes.dex` | `unaligned.apk` |
 | 对齐（75-76） | `zipalign -f 4 unaligned.apk aligned.apk` | `aligned.apk` |
-| 签名密钥（78-89） | 仅当 `apk/gridtrade.jks` 不存在时 `keytool -genkeypair`（RSA 2048、有效期 10000 天、dname `CN=Gridtrade,…`；口令硬编码，本文不复述） | `gridtrade.jks` |
-| 签名（91-98） | `apksigner sign --ks gridtrade.jks --ks-key-alias gridtrade --out gridtrade.apk aligned.apk` | `apk/gridtrade.apk` |
+| 签名密钥（78-89） | 仅当 `apk/binancetrade.jks` 不存在时 `keytool -genkeypair`（RSA 2048、有效期 10000 天、dname `CN=Binancetrade,…`；口令硬编码，本文不复述） | `binancetrade.jks` |
+| 签名（91-98） | `apksigner sign --ks binancetrade.jks --ks-key-alias binancetrade --out binancetrade.apk aligned.apk` | `apk/binancetrade.apk` |
 | 校验（100-101） | `apksigner verify --print-certs` + `echo built` | 证书输出 |
 
 .env` 机制：构建时把 `SERVER_URL`/`TOKEN` 编译进 `BuildConfig`；**TOKEN 留空时显示登录页**（Google 登录或令牌备用）。
@@ -338,37 +338,37 @@ APK 通过 UA `GridtradeShell` 识别，使用专用导航：
 
 ## 10. MainActivity 结构
 
-`apk/src/com/gridtrade/panel/MainActivity.java`（538 行）是单 Activity WebView 壳，无 Gradle、无 JS 桥。
+`apk/src/com/binancetrade/panel/MainActivity.java`（538 行）是单 Activity WebView 壳，无 Gradle、无 JS 桥。
 
 | 类别 | 事实 | 行 |
 | --- | --- | --- |
-| 常量 | `TAG="Gridtrade"`、`PREFS="gridtrade"`、`DEFAULT_SERVER/DEFAULT_TOKEN=BuildConfig.*` | 42-45 |
+| 常量 | `TAG="Binancetrade"`、`PREFS="binancetrade"`、`DEFAULT_SERVER/DEFAULT_TOKEN=BuildConfig.*` | 42-45 |
 | 字段 | `prefs/root/panel/webView/progress/errorPanel/errorMessage/serverInput/tokenInput/server/injectedToken/pageFailed/tokenPushed` | 59-71 |
 | `onCreate` | 读 SharedPreferences `server/token`（空则用 BuildConfig）；token 为空→`showSetup()`，否则直接 `showPanel()` | 73-94 |
-| `showSetup` | 原生设置页：品牌 `GRIDTRADE`、`量化研究终端`、`服务器地址`、`访问令牌`、`打开面板`、3 条提示 | 96-168 |
+| `showSetup` | 原生设置页：品牌 `BINANCETRADE`、`量化研究终端`、`服务器地址`、`访问令牌`、`打开面板`、3 条提示 | 96-168 |
 | `connect` | 地址 `normalize`（补 `http://`、去尾 `/`）；写 prefs；`showPanel` | 170-180 |
 | `showPanel` | 建 WebView + 2dp 进度条 + 错误面板，`loadUrl(server)` | 182-209 |
 | `buildErrorPanel` | `无法连接服务器` + 错误描述 + `重试`（reload）+ `服务器与令牌` | 211-253 |
 | `configureWebView` | 调试开关、WebSettings、CookieManager、WebViewClient/WebChromeClient | 255-330 |
-| `syncToken` | JS 读 `localStorage['gridtrade.token']`；与注入值不同则写 localStorage 并 `reload()` 一次；否则回写 prefs | 332-349 |
+| `syncToken` | JS 读 `localStorage['binancetrade.token']`；与注入值不同则写 localStorage 并 `reload()` 一次；否则回写 prefs | 332-349 |
 | `signOut` | 清 prefs token、`removeAllCookies`、JS 删 localStorage token，回设置页 | 391-402 |
 | `onBackPressed` / `showPanelMenu` | 可后退则 `goBack()`；否则弹菜单：`重新加载`/`服务器与令牌`/`退出登录`/`退出应用`/`取消` | 404-434 |
 | 生命周期 | `onPause/onResume` 转发 WebView；`onDestroy` 销毁 panel | 436-452 |
 
-WebView 设置（`MainActivity.java:255-330`）：调试开关 `setWebContentsDebuggingEnabled(true)`（**当前在 :256**）；`useWideViewPort=true`、`loadWithOverviewMode=false`、JS/DOM Storage/Database 开启、文件与内容访问关闭、缩放关闭、`MIXED_CONTENT_COMPATIBILITY_MODE`、UA 追加 `GridtradeShell/0.1`（258-270）；Cookie 接受、拒绝第三方（272-274）；同 host 留在 WebView、异 host 用 `Intent.ACTION_VIEW` 外跳（276-288）；`onPageFinished` 调 `syncToken()`（300-304）。
+WebView 设置（`MainActivity.java:255-330`）：调试开关 `setWebContentsDebuggingEnabled(true)`（**当前在 :256**）；`useWideViewPort=true`、`loadWithOverviewMode=false`、JS/DOM Storage/Database 开启、文件与内容访问关闭、缩放关闭、`MIXED_CONTENT_COMPATIBILITY_MODE`、UA 追加 `BinancetradeShell/0.1`（258-270）；Cookie 接受、拒绝第三方（272-274）；同 host 留在 WebView、异 host 用 `Intent.ACTION_VIEW` 外跳（276-288）；`onPageFinished` 调 `syncToken()`（300-304）。
 
-存储与桥：localStorage 只读写 `gridtrade.token`（335,340,397）；SharedPreferences 文件名 `gridtrade`，键 `server`/`token`（85-86,177,346,392）；Cookie 无手动注入，退出时全部清除（393）；**JS 桥：代码中不存在**（无 `addJavascriptInterface`/`@JavascriptInterface`），原生→JS 仅 `evaluateJavascript` 单向注入。构建时注入的 token 以 `BuildConfig.DEFAULT_TOKEN` 形式存在，仓库中无真实值。
+存储与桥：localStorage 只读写 `binancetrade.token`（335,340,397）；SharedPreferences 文件名 `binancetrade`，键 `server`/`token`（85-86,177,346,392）；Cookie 无手动注入，退出时全部清除（393）；**JS 桥：代码中不存在**（无 `addJavascriptInterface`/`@JavascriptInterface`），原生→JS 仅 `evaluateJavascript` 单向注入。构建时注入的 token 以 `BuildConfig.DEFAULT_TOKEN` 形式存在，仓库中无真实值。
 
 ## 11. 旧文档勘误
 
 | 旧说法（来源） | 实际（当前代码） |
 | --- | --- |
-| “9 页”（`02-开发进度与变更记录.md:52,72,80`、`03-部署与运维手册.md:190`、`04-测试手册.md:81,121`、`06-下一步与待办.md:14,21,60,99`、`vault/gridtrade-项目交接总览-2026-11-16.md`） | **12 条路由/12 页**（`web/src/router.ts:3-15`、`web/src/App.tsx:42-63`） |
+| “9 页”（`02-开发进度与变更记录.md:52,72,80`、`03-部署与运维手册.md:190`、`04-测试手册.md:81,121`、`06-下一步与待办.md:14,21,60,99`、`vault/binancetrade-项目交接总览-2026-11-16.md`） | **12 条路由/12 页**（`web/src/router.ts:3-15`、`web/src/App.tsx:42-63`） |
 | “10 个 hash 路由”，表内缺 `#/live`（`01-项目总览与架构.md:44-57`） | 12 条，含 `#/live`、`#/binance`（`router.ts:8`；`App.tsx:52-53`） |
 | “10 条路由（overview/…/strategy）”漏 live（`04-测试手册.md:58`） | 12 条，列表含 `live`、`binance`（`router.ts:3-15`） |
 | “更多抽屉内 9 页/列全部 9 页”（`01-项目总览与架构.md:60`、`04-测试手册.md:81`） | 抽屉渲染全部 **11** 项（`Layout.tsx:470`）；底栏确为 4 页面 + “更多”=5 按钮（`Layout.tsx:326,434-460`） |
-| 历史笔记称 APK 默认地址已改为/硬编码为 `http://81.71.71.131:8000`（`05-问题与决策记录.md:35`、`vault/gridtrade-项目交接总览:52`） | 源码默认仍是 `http://10.0.2.2:8000`（`apk/build.sh:37`）；公网地址由未入库的 `apk/.env` 注入，模板见 `apk/.env.example:4` |
-| “调试开关 `MainActivity.java:252`”（历史笔记/旧报告行号） | 当前在 `apk/src/com/gridtrade/panel/MainActivity.java:256`（`setWebContentsDebuggingEnabled(true)`） |
+| 历史笔记称 APK 默认地址已改为/硬编码为 `http://81.71.71.131:8000`（`05-问题与决策记录.md:35`、`vault/binancetrade-项目交接总览:52`） | 源码默认仍是 `http://10.0.2.2:8000`（`apk/build.sh:37`）；公网地址由未入库的 `apk/.env` 注入，模板见 `apk/.env.example:4` |
+| “调试开关 `MainActivity.java:252`”（历史笔记/旧报告行号） | 当前在 `apk/src/com/binancetrade/panel/MainActivity.java:256`（`setWebContentsDebuggingEnabled(true)`） |
 | “aapt2 → **javac 21** → d8”（`02-开发进度与变更记录.md:65`） | `javac --release 17`（JDK 21 运行 javac，产出 Java 17 字节码，`apk/build.sh:65`） |
 | “TypeScript 5.9”技术栈（`01-项目总览与架构.md:18`） | `package.json` 声明 `^5.7.2`，lock 解析 `5.9.3`（`web/package.json:24`、`web/pnpm-lock.yaml:40-41`） |
 | 后端 API 清单缺 paper/live/admin（`01-项目总览与架构.md:68-91`） | `api.ts` 有 `/api/paper*`、`/api/live*`，admin 页另有 `/api/admin/*`（`web/src/api.ts:633-775`、`web/public/admin/index.html:185-321`） |
@@ -376,7 +376,7 @@ WebView 设置（`MainActivity.java:255-330`）：调试开关 `setWebContentsDe
 | “单次回放 14 个 canvas/14 图”（`02:54`、`04:59`） | 代码只装配 2 个图表实例（权益+回撤）；canvas 数由库决定，`14` 属运行时观测，历史笔记（未复核） |
 | APK 版本/SDK（`02-开发进度与变更记录.md:61`：0.1.0 / minSdk 26 / targetSdk 34） | **一致**；另 `versionCode=1`（旧文档未记）：`apk/AndroidManifest.xml:4-7`、`apk/build.sh:59-62` |
 | “pytest 53 passed”（`04-测试手册.md:13`）vs “74 passed”（`02:48`、`09:71`） | 文档内部矛盾，非前端代码事实；以最新测试结果为准，本文不裁决 |
-| APK 产物约 25KB（`02-开发进度与变更记录.md:65`） | `apk/gridtrade.apk` 实际 25,409 字节，与 `vault:52` 一致 |
+| APK 产物约 25KB（`02-开发进度与变更记录.md:65`） | `apk/binancetrade.apk` 实际 25,409 字节，与 `vault:52` 一致 |
 
 ### 构建（Windows / Git Bash，2026-11-18 实测）
 
@@ -394,6 +394,6 @@ WebView 设置（`MainActivity.java:255-330`）：调试开关 `setWebContentsDe
 ANDROID_HOME=/c/Users/<you>/AppData/Local/Android/Sdk bash apk/build.sh
 `
 
-产物：pk/gridtrade.apk（约 25 KB），apt2 dump badging 验证 ersionCode=2 / versionName=0.2.0 / minSdk=26 / targetSdk=34；BuildConfig.DEFAULT_SERVER 与 32 字符 DEFAULT_TOKEN 来自 pk/.env。
+产物：pk/binancetrade.apk（约 25 KB），apt2 dump badging 验证 ersionCode=2 / versionName=0.2.0 / minSdk=26 / targetSdk=34；BuildConfig.DEFAULT_SERVER 与 32 字符 DEFAULT_TOKEN 来自 pk/.env。
 
-> ⚠️ 本机没有旧签名密钥，构建时**新生成了 pk/gridtrade.jks**（gitignored）：安装前必须先卸载手机上的旧版 App（签名不同无法覆盖）；**务必备份该 keystore**，否则以后无法升级安装。
+> ⚠️ 本机没有旧签名密钥，构建时**新生成了 pk/binancetrade.jks**（gitignored）：安装前必须先卸载手机上的旧版 App（签名不同无法覆盖）；**务必备份该 keystore**，否则以后无法升级安装。

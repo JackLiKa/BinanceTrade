@@ -22,7 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from gridtrade.api.binance_gateway import BinanceGateway, BinanceGatewayError  # noqa: E402
+from binancetrade.api.binance_gateway import BinanceGateway, BinanceGatewayError  # noqa: E402
 
 
 def _gateway(*, allow_funds: bool = False) -> BinanceGateway:

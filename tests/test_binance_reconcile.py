@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from gridtrade.api.binance_reconcile import Alert, Ledger, Reconciler
+from binancetrade.api.binance_reconcile import Alert, Ledger, Reconciler
 
 
 class FakeClient:

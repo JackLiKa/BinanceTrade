@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gridtrade.api.store import Store
+from binancetrade.api.store import Store
 
 
 def test_fail_interrupted_only_touches_active_runs(tmp_path):

@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
-from gridtrade.domain.models import Bar, SymbolFilters
-from gridtrade.research.dataset import Dataset
+from binancetrade.domain.models import Bar, SymbolFilters
+from binancetrade.research.dataset import Dataset
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 FILTERS = SymbolFilters(tick_size=0.01, step_size=0.01, min_notional=5.0)

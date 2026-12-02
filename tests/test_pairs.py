@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from gridtrade.research.pairs import estimate_beta, generate_signals, spread_stats
+from binancetrade.research.pairs import estimate_beta, generate_signals, spread_stats
 
 
 def test_pair_beta_and_signal_rules():

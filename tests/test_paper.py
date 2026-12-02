@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from gridtrade.api.config import PaperConfig
-from gridtrade.api.paper import PaperEngine
+from binancetrade.api.config import PaperConfig
+from binancetrade.api.paper import PaperEngine
 
 
 class FakeFeed:

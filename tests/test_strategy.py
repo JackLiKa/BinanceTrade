@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from gridtrade.domain.models import Fill, OrderType, Side, TimeInForce
-from gridtrade.strategy.base import StrategyContext
-from gridtrade.strategy.grid import GridParams, GridStrategy
+from binancetrade.domain.models import Fill, OrderType, Side, TimeInForce
+from binancetrade.strategy.base import StrategyContext
+from binancetrade.strategy.grid import GridParams, GridStrategy
 
 from conftest import FILTERS, T0, make_bar
 

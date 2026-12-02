@@ -39,8 +39,8 @@ React 卸载整棵树，页面变黑。和“一次拉的数据太多”关系�
 ### 2.2 关键代码
 | 层 | 文件 | 作用 |
 | --- | --- | --- |
-| 后端 | `src/gridtrade/api/google_auth.py` | `GoogleAuthStore`（auth.db：配置/白名单/会话）、`GoogleDeviceFlow`（device code/token/userinfo） |
-| 路由 | `src/gridtrade/api/app.py` | `/api/auth/providers`、`/api/auth/google/start`、`/api/auth/google/poll`；`/api/auth/logout` 撤销会话；`require_token` 同时接受静态令牌与 Google 会话 |
+| 后端 | `src/binancetrade/api/google_auth.py` | `GoogleAuthStore`（auth.db：配置/白名单/会话）、`GoogleDeviceFlow`（device code/token/userinfo） |
+| 路由 | `src/binancetrade/api/app.py` | `/api/auth/providers`、`/api/auth/google/start`、`/api/auth/google/poll`；`/api/auth/logout` 撤销会话；`require_token` 同时接受静态令牌与 Google 会话 |
 | 管理端 | 同上 | `GET/POST /api/admin/google*`：Client ID/Secret、启停、允许邮箱增删 |
 | 前端 | `web/src/pages/Login.tsx`、`api.ts`、`store.tsx` | Google 登录按钮、code 展示、轮询、cookie 会话恢复；令牌登录保留为备用 |
 | 后台 UI | `web/public/admin/index.html` | 菜单式布局（概览/实盘/模拟盘/Google/安全/审计）；“Google 登录”页：凭据、启停、允许账号列表 |
@@ -52,8 +52,8 @@ React 卸载整棵树，页面变黑。和“一次拉的数据太多”关系�
   - `google_users(email, name, added_at, added_by, active)`
   - `google_sessions(token, email, created_at, expires_at)`
 - 新增环境变量（`.env`，需重启）：
-  - `GRIDTRADE_GOOGLE_RELAY`：东京 Google 中继地址（如 `http://10.66.0.2:8101`）
-  - `GRIDTRADE_GOOGLE_RELAY_TOKEN`：中继共享头 `X-Relay-Token`（可选，建议设置）
+  - `BINANCETRADE_GOOGLE_RELAY`：东京 Google 中继地址（如 `http://10.66.0.2:8101`）
+  - `BINANCETRADE_GOOGLE_RELAY_TOKEN`：中继共享头 `X-Relay-Token`（可选，建议设置）
 - 删除白名单账号会同时删除其 Google 会话；静态面板令牌不受影响。
 
 ### 2.4 广州 → Google 的网络问题（部署前提）
@@ -61,24 +61,24 @@ React 卸载整棵树，页面变黑。和“一次拉的数据太多”关系�
 因此新增：
 - `scripts/tokyo_google_relay.py`：只转发 3 个固定 Google 端点（`/device/code`、`/token`、`/userinfo`），
   监听 WireGuard `10.66.0.2:8101`，不是通用代理。
-- 面板配置 `GRIDTRADE_GOOGLE_RELAY` 指向它；未配置时仍会尝试直连 Google（仅本地/可直连环境可用）。
-- **已部署（2026-11-18）**：东京节点 `gridtrade-google-relay.service`（enabled/active），监听 `10.66.0.2:8101`；
-  广州 `.env` 已改为 `GRIDTRADE_GOOGLE_RELAY=http://10.66.0.2:8101` + token（0600，不入库）。
+- 面板配置 `BINANCETRADE_GOOGLE_RELAY` 指向它；未配置时仍会尝试直连 Google（仅本地/可直连环境可用）。
+- **已部署（2026-11-18）**：东京节点 `binancetrade-google-relay.service`（enabled/active），监听 `10.66.0.2:8101`；
+  广州 `.env` 已改为 `BINANCETRADE_GOOGLE_RELAY=http://10.66.0.2:8101` + token（0600，不入库）。
   实测面板 `POST /api/auth/google/start` 返回真实 Google `user_code`（HTTP 200）。
 
 东京节点部署（Lightsail 浏览器 SSH / 你的 SSH）：
 ```bash
-sudo mkdir -p /opt/gridtrade/scripts
+sudo mkdir -p /opt/binancetrade/scripts
 sudo curl -fsSL https://raw.githubusercontent.com/JackLiKa/BinanceTrade/main/scripts/tokyo_google_relay.py \
-  -o /opt/gridtrade/scripts/tokyo_google_relay.py
-sudo tee /etc/systemd/system/gridtrade-google-relay.service >/dev/null <<'UNIT'
+  -o /opt/binancetrade/scripts/tokyo_google_relay.py
+sudo tee /etc/systemd/system/binancetrade-google-relay.service >/dev/null <<'UNIT'
 [Unit]
-Description=Gridtrade Google OAuth relay
+Description=Binancetrade Google OAuth relay
 After=network-online.target wg-quick@wg0.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/gridtrade/scripts/tokyo_google_relay.py
+ExecStart=/usr/bin/python3 /opt/binancetrade/scripts/tokyo_google_relay.py
 Environment=RELAY_BIND=10.66.0.2
 Environment=RELAY_PORT=8101
 Environment=RELAY_TOKEN=请替换为随机串
@@ -87,15 +87,15 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 UNIT
-sudo systemctl daemon-reload && sudo systemctl enable --now gridtrade-google-relay
+sudo systemctl daemon-reload && sudo systemctl enable --now binancetrade-google-relay
 curl -s http://10.66.0.2:8101/healthz
 ```
 广州 `.env`：
 ```
-GRIDTRADE_GOOGLE_RELAY=http://10.66.0.2:8101
-GRIDTRADE_GOOGLE_RELAY_TOKEN=请替换为随机串
+BINANCETRADE_GOOGLE_RELAY=http://10.66.0.2:8101
+BINANCETRADE_GOOGLE_RELAY_TOKEN=请替换为随机串
 ```
-重启 gridtrade。
+重启 binancetrade。
 
 ### 2.5 Google Cloud 配置步骤
 1. <https://console.cloud.google.com/> 建项目 → APIs & Services → OAuth consent screen（External）。
@@ -124,7 +124,7 @@ GRIDTRADE_GOOGLE_RELAY_TOKEN=请替换为随机串
 ## 2.8 标准 OAuth 与 HTTPS（2026-11-18 终态）
 
 `jacklika.com` 已接入 Cloudflare Tunnel，公网地址 **https://gt.jacklika.com**；
-Web 客户端、账号选择页、后台 Google 登录、APK 系统浏览器 + `gridtrade://` 深链均已上线。
+Web 客户端、账号选择页、后台 Google 登录、APK 系统浏览器 + `binancetrade://` 深链均已上线。
 详见 [15](15-HTTPS与标准Google-OAuth-2026-11-18.md)。
 
 ## 3. 测试与验证

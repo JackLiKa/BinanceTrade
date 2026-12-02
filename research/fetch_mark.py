@@ -6,7 +6,7 @@ uses for liquidation triggers, so replay should use them instead of last-price
 OHLC whenever available.
 
 Usage:
-    GRIDTRADE_BINANCE_NODE_URL=http://10.66.0.2:8100 \
+    BINANCETRADE_BINANCE_NODE_URL=http://10.66.0.2:8100 \
         .venv/bin/python research/fetch_mark.py --symbol GOOGLUSDT
 """
 
@@ -26,7 +26,7 @@ DATA = Path(__file__).resolve().parent / "data"
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbol", default="GOOGLUSDT")
-    ap.add_argument("--node", default=os.environ.get("GRIDTRADE_BINANCE_NODE_URL", "http://10.66.0.2:8100"))
+    ap.add_argument("--node", default=os.environ.get("BINANCETRADE_BINANCE_NODE_URL", "http://10.66.0.2:8100"))
     args = ap.parse_args()
 
     bar_path = DATA / f"{args.symbol}_1m.parquet"

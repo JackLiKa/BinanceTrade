@@ -28,7 +28,7 @@ CTX = ssl.create_default_context()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "gridtrade-google-relay/0.1"
+    server_version = "binancetrade-google-relay/0.1"
 
     def log_message(self, fmt: str, *args: object) -> None:
         print("%s - %s" % (self.address_string(), fmt % args), flush=True)

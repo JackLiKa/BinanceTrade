@@ -1,6 +1,6 @@
-/** Runtime shell detection: the Android WebView app appends GridtradeShell to its UA. */
+/** Runtime shell detection: the Android WebView app appends BinancetradeShell to its UA. */
 export function isShellApp(): boolean {
-  return typeof navigator !== 'undefined' && navigator.userAgent.includes('GridtradeShell')
+  return typeof navigator !== 'undefined' && navigator.userAgent.includes('BinancetradeShell')
 }
 
 export function defaultRoute(): 'market' | 'overview' {

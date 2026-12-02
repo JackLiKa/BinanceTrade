@@ -19,7 +19,7 @@ export const DEFAULT_PARAMS: GridParams = {
   auto_target_vol: 0.25,
 }
 
-const KEY = 'gridtrade.params'
+const KEY = 'binancetrade.params'
 
 export function loadParams(): GridParams {
   try {

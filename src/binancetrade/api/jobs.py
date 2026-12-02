@@ -15,7 +15,7 @@ from typing import Callable
 
 from .store import Store, utcnow
 
-log = logging.getLogger("gridtrade.jobs")
+log = logging.getLogger("binancetrade.jobs")
 
 Progress = Callable[[float, str], None]
 JobFn = Callable[[Progress], dict]

@@ -49,13 +49,13 @@ def default_env_path() -> Path:
     When the package is installed non-editable, ``REPO_ROOT`` points inside
     site-packages; the working directory (systemd ``WorkingDirectory``) is the
     deployment root, so prefer it when it looks like a checkout. An explicit
-    ``GRIDTRADE_ENV_FILE`` always wins.
+    ``BINANCETRADE_ENV_FILE`` always wins.
     """
-    explicit = os.environ.get("GRIDTRADE_ENV_FILE", "").strip()
+    explicit = os.environ.get("BINANCETRADE_ENV_FILE", "").strip()
     if explicit:
         return Path(explicit)
     cwd = Path.cwd()
-    if (cwd / "pyproject.toml").is_file() or (cwd / "src" / "gridtrade").is_dir():
+    if (cwd / "pyproject.toml").is_file() or (cwd / "src" / "binancetrade").is_dir():
         return cwd / ".env"
     return REPO_ROOT / ".env"
 
@@ -88,7 +88,7 @@ def load_env_file(path: Path | None = None) -> Path | None:
 
 
 def _token(var_dir: Path) -> str:
-    env = os.environ.get("GRIDTRADE_TOKEN", "").strip()
+    env = os.environ.get("BINANCETRADE_TOKEN", "").strip()
     if env:
         return env
     var_dir.mkdir(parents=True, exist_ok=True)
@@ -104,8 +104,8 @@ def _token(var_dir: Path) -> str:
 
 
 def _symbols() -> list[str]:
-    raw = os.environ.get("GRIDTRADE_PAPER_SYMBOLS") or os.environ.get(
-        "GRIDTRADE_PAPER_SYMBOL", "SKHY_USDT,SPCX_USDT,GOOGL_USDT,AMGN_USDT"
+    raw = os.environ.get("BINANCETRADE_PAPER_SYMBOLS") or os.environ.get(
+        "BINANCETRADE_PAPER_SYMBOL", "SKHY_USDT,SPCX_USDT,GOOGL_USDT,AMGN_USDT"
     )
     seen: list[str] = []
     for item in raw.split(","):
@@ -141,22 +141,22 @@ class PaperConfig:
     @classmethod
     def from_env(cls) -> PaperConfig:
         return cls(
-            enabled=_env_bool("GRIDTRADE_PAPER_ENABLED", True),
-            autostart=_env_bool("GRIDTRADE_PAPER_AUTOSTART", True),
+            enabled=_env_bool("BINANCETRADE_PAPER_ENABLED", True),
+            autostart=_env_bool("BINANCETRADE_PAPER_AUTOSTART", True),
             source="binance",
-            node_url=os.environ.get("GRIDTRADE_BINANCE_NODE_URL", "").strip().rstrip("/"),
+            node_url=os.environ.get("BINANCETRADE_BINANCE_NODE_URL", "").strip().rstrip("/"),
             symbols=_symbols(),
-            capital=_as_float("GRIDTRADE_PAPER_CAPITAL", 10_000.0),
-            leverage=_as_float("GRIDTRADE_PAPER_LEVERAGE", 2.0),
-            spacing_bp=_as_float("GRIDTRADE_PAPER_SPACING_BP", 60.0),
-            levels=_as_int("GRIDTRADE_PAPER_LEVELS", 20),
-            stop_dd_pct=_as_float("GRIDTRADE_PAPER_STOP_DD_PCT", 10.0),
-            maker_fee_bp=_as_float("GRIDTRADE_PAPER_MAKER_FEE_BP", 2.0),
-            taker_fee_bp=_as_float("GRIDTRADE_PAPER_TAKER_FEE_BP", 5.0),
-            slippage_bp=max(0.0, _as_float("GRIDTRADE_PAPER_SLIPPAGE_BP", 0.2)),
-            use_exchange_fees=_env_bool("GRIDTRADE_PAPER_USE_EXCHANGE_FEES", True),
-            liquidation_fee_bp=max(0.0, _as_float("GRIDTRADE_PAPER_LIQUIDATION_FEE_BP", 150.0)),
-            poll_seconds=max(1.0, _as_float("GRIDTRADE_PAPER_POLL_SECONDS", 3.0)),
+            capital=_as_float("BINANCETRADE_PAPER_CAPITAL", 10_000.0),
+            leverage=_as_float("BINANCETRADE_PAPER_LEVERAGE", 2.0),
+            spacing_bp=_as_float("BINANCETRADE_PAPER_SPACING_BP", 60.0),
+            levels=_as_int("BINANCETRADE_PAPER_LEVELS", 20),
+            stop_dd_pct=_as_float("BINANCETRADE_PAPER_STOP_DD_PCT", 10.0),
+            maker_fee_bp=_as_float("BINANCETRADE_PAPER_MAKER_FEE_BP", 2.0),
+            taker_fee_bp=_as_float("BINANCETRADE_PAPER_TAKER_FEE_BP", 5.0),
+            slippage_bp=max(0.0, _as_float("BINANCETRADE_PAPER_SLIPPAGE_BP", 0.2)),
+            use_exchange_fees=_env_bool("BINANCETRADE_PAPER_USE_EXCHANGE_FEES", True),
+            liquidation_fee_bp=max(0.0, _as_float("BINANCETRADE_PAPER_LIQUIDATION_FEE_BP", 150.0)),
+            poll_seconds=max(1.0, _as_float("BINANCETRADE_PAPER_POLL_SECONDS", 3.0)),
         )
 
 
@@ -232,40 +232,40 @@ class Settings:
     def from_env(cls) -> Settings:
         load_env_file()
         origins = os.environ.get(
-            "GRIDTRADE_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+            "BINANCETRADE_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
         )
         return cls(
-            data_dir=Path(os.environ.get("GRIDTRADE_DATA", REPO_ROOT / "research" / "data")),
-            var_dir=Path(os.environ.get("GRIDTRADE_VAR", REPO_ROOT / "var")),
-            web_dir=Path(os.environ.get("GRIDTRADE_WEB", REPO_ROOT / "web" / "dist")),
-            symbol=os.environ.get("GRIDTRADE_SYMBOL", "GOOGLUSDT"),
-            host=os.environ.get("GRIDTRADE_HOST", "127.0.0.1"),
-            port=_as_int("GRIDTRADE_PORT", 8000),
-            auto_run=_env_bool("GRIDTRADE_AUTORUN", True),
-            secure_cookie=_env_bool("GRIDTRADE_SECURE_COOKIE", False),
-            market_live=_env_bool("GRIDTRADE_MARKET_LIVE", True),
-            proxy=os.environ.get("GRIDTRADE_PROXY", "").strip(),
-            binance_node_url=os.environ.get("GRIDTRADE_BINANCE_NODE_URL", "").strip(),
-            google_relay_url=os.environ.get("GRIDTRADE_GOOGLE_RELAY", "").strip(),
-            google_relay_token=os.environ.get("GRIDTRADE_GOOGLE_RELAY_TOKEN", "").strip(),
-            public_url=os.environ.get("GRIDTRADE_PUBLIC_URL", "").strip().rstrip("/"),
-            tw_public_url=os.environ.get("GRIDTRADE_TW_PUBLIC_URL", "https://tw.jacklika.com").strip().rstrip("/"),
-            tw_google_client_id=os.environ.get("GRIDTRADE_TW_GOOGLE_CLIENT_ID", "").strip(),
-            tw_google_client_secret=os.environ.get("GRIDTRADE_TW_GOOGLE_CLIENT_SECRET", "").strip(),
+            data_dir=Path(os.environ.get("BINANCETRADE_DATA", REPO_ROOT / "research" / "data")),
+            var_dir=Path(os.environ.get("BINANCETRADE_VAR", REPO_ROOT / "var")),
+            web_dir=Path(os.environ.get("BINANCETRADE_WEB", REPO_ROOT / "web" / "dist")),
+            symbol=os.environ.get("BINANCETRADE_SYMBOL", "GOOGLUSDT"),
+            host=os.environ.get("BINANCETRADE_HOST", "127.0.0.1"),
+            port=_as_int("BINANCETRADE_PORT", 8000),
+            auto_run=_env_bool("BINANCETRADE_AUTORUN", True),
+            secure_cookie=_env_bool("BINANCETRADE_SECURE_COOKIE", False),
+            market_live=_env_bool("BINANCETRADE_MARKET_LIVE", True),
+            proxy=os.environ.get("BINANCETRADE_PROXY", "").strip(),
+            binance_node_url=os.environ.get("BINANCETRADE_BINANCE_NODE_URL", "").strip(),
+            google_relay_url=os.environ.get("BINANCETRADE_GOOGLE_RELAY", "").strip(),
+            google_relay_token=os.environ.get("BINANCETRADE_GOOGLE_RELAY_TOKEN", "").strip(),
+            public_url=os.environ.get("BINANCETRADE_PUBLIC_URL", "").strip().rstrip("/"),
+            tw_public_url=os.environ.get("BINANCETRADE_TW_PUBLIC_URL", "https://tw.jacklika.com").strip().rstrip("/"),
+            tw_google_client_id=os.environ.get("BINANCETRADE_TW_GOOGLE_CLIENT_ID", "").strip(),
+            tw_google_client_secret=os.environ.get("BINANCETRADE_TW_GOOGLE_CLIENT_SECRET", "").strip(),
             tw_allowed_emails=[
                 item.strip().lower()
                 for item in os.environ.get(
-                    "GRIDTRADE_TW_ALLOWED_EMAILS",
+                    "BINANCETRADE_TW_ALLOWED_EMAILS",
                     "040418jie@gmail.com,jacklika.business@gmail.com",
                 ).split(",")
                 if item.strip()
             ],
-            token=os.environ.get("GRIDTRADE_TOKEN", "").strip(),
+            token=os.environ.get("BINANCETRADE_TOKEN", "").strip(),
             cors_origins=[o.strip() for o in origins.split(",") if o.strip()],
             pair_symbols=[
                 item.strip().upper().replace("_", "")
                 for item in os.environ.get(
-                    "GRIDTRADE_PAIR_SYMBOLS",
+                    "BINANCETRADE_PAIR_SYMBOLS",
                     "NVDAUSDT,AMDUSDT,AVGOUSDT,QCOMUSDT,TSMUSDT,INTCUSDT,MUUSDT,ARMUSDT,ASMLUSDT,MRVLUSDT,AMATUSDT,LRCXUSDT,KLACUSDT,TXNUSDT,SMCIUSDT,SNDKUSDT,WDCUSDT,STMUSDT,"
                     "GOOGLUSDT,METAUSDT,AAPLUSDT,MSFTUSDT,AMZNUSDT,NFLXUSDT,CRMUSDT,ADBEUSDT,NOWUSDT,IBMUSDT,ORCLUSDT,CSCOUSDT,TEAMUSDT,ZMUSDT,DDOGUSDT,SNOWUSDT,PANWUSDT,CRWDUSDT,NETUSDT,SHOPUSDT,"
                     "JPMUSDT,BACUSDT,GSUSDT,MSUSDT,PYPLUSDT,SOFIUSDT,HOODUSDT,COINUSDT,MSTRUSDT,BRKBUSDT,VUSDT,IBKRUSDT,"

@@ -55,11 +55,11 @@ ALLOWED_HOSTS = {
 }
 
 SOURCE_FILES = [
-    ROOT / "src/gridtrade/api/live.py",
-    ROOT / "src/gridtrade/api/paper.py",
-    ROOT / "src/gridtrade/api/binance_futures.py",
-    ROOT / "src/gridtrade/api/binance_node.py",
-    ROOT / "src/gridtrade/api/adapter_server.py",
+    ROOT / "src/binancetrade/api/live.py",
+    ROOT / "src/binancetrade/api/paper.py",
+    ROOT / "src/binancetrade/api/binance_futures.py",
+    ROOT / "src/binancetrade/api/binance_node.py",
+    ROOT / "src/binancetrade/api/adapter_server.py",
     ROOT / "research/fetch.py",
 ]
 

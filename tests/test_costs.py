@@ -6,7 +6,7 @@ import math
 
 import pytest
 
-from gridtrade.strategy.costs import CostModel, round_trip_cost_bp
+from binancetrade.strategy.costs import CostModel, round_trip_cost_bp
 
 MAKER = 2.0
 TAKER = 5.0

@@ -9,7 +9,7 @@ kill switch so a human sees it before the next order.
 Design notes
 ------------
 * **Ledger**: every order the adapter submits is appended to a JSON file
-  (``ADAPTER_LEDGER``, default ``/opt/gridtrade/state/ledger.json``). Explicit
+  (``ADAPTER_LEDGER``, default ``/opt/binancetrade/state/ledger.json``). Explicit
   cancels mark entries closed. This is deliberately a *log*, not a source of
   truth — the exchange wins; differences are alerts, not silent corrections.
 * **Alerts** are JSONL (``ADAPTER_ALERT_LOG``) plus a bounded in-memory ring so
@@ -28,10 +28,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-logger = logging.getLogger("gridtrade.reconcile")
+logger = logging.getLogger("binancetrade.reconcile")
 
-DEFAULT_LEDGER = "/opt/gridtrade/state/ledger.json"
-DEFAULT_ALERT_LOG = "/opt/gridtrade/state/alerts.jsonl"
+DEFAULT_LEDGER = "/opt/binancetrade/state/ledger.json"
+DEFAULT_ALERT_LOG = "/opt/binancetrade/state/alerts.jsonl"
 LEVELS = ("info", "warn", "critical")
 
 
@@ -288,7 +288,7 @@ class Reconciler:
                     logger.exception("reconcile loop error")
                 self._stop.wait(max(3.0, interval_s))
 
-        self._thread = threading.Thread(target=loop, name="gridtrade-reconcile", daemon=True)
+        self._thread = threading.Thread(target=loop, name="binancetrade-reconcile", daemon=True)
         self._thread.start()
         logger.info("reconciler started, interval=%.1fs", interval_s)
 

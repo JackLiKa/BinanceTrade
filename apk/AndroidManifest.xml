@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.gridtrade.panel"
+    package="com.binancetrade.panel"
     android:versionCode="9"
     android:versionName="0.3.5">
 
@@ -32,7 +32,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="gridtrade" android:host="oauth" />
+                <data android:scheme="binancetrade" android:host="oauth" />
             </intent-filter>
         </activity>
     </application>

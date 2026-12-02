@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from gridtrade.api.service import ResearchService
+from binancetrade.api.service import ResearchService
 
 
 class _Live:

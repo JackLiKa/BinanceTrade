@@ -6,10 +6,10 @@ from datetime import datetime, timezone
 
 import pytest
 
-from gridtrade.domain.models import Bar, SymbolFilters
-from gridtrade.execution.simulated import SimExecution, SimFees
-from gridtrade.research.metrics import compute_stats
-from gridtrade.risk.liquidation import (
+from binancetrade.domain.models import Bar, SymbolFilters
+from binancetrade.execution.simulated import SimExecution, SimFees
+from binancetrade.research.metrics import compute_stats
+from binancetrade.risk.liquidation import (
     DEFAULT_MAINTENANCE_TIERS,
     cross_liquidation_price,
     liquidation_price,

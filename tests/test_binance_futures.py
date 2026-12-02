@@ -17,8 +17,8 @@ from urllib.parse import parse_qsl, urlencode
 import httpx
 import pytest
 
-from gridtrade.api import binance_futures
-from gridtrade.api.binance_futures import (
+from binancetrade.api import binance_futures
+from binancetrade.api.binance_futures import (
     LIVE_BASE_URL,
     MAX_PRICE_DEVIATION,
     BinanceFuturesClient,

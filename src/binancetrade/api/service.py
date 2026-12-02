@@ -102,7 +102,7 @@ class ResearchService:
             with httpx.Client(
                 base_url=self.live.node_url,
                 timeout=httpx.Timeout(6.0, connect=2.0),
-                headers={"User-Agent": "gridtrade/0.1 research-risk"},
+                headers={"User-Agent": "binancetrade/0.1 research-risk"},
             ) as client:
                 bracket_response = client.get(
                     "/market/leverage-bracket", params={"symbol": symbol}

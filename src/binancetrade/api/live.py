@@ -50,7 +50,7 @@ class LiveMarket:
             self._node_client = httpx.AsyncClient(
                 base_url=self.node_url,
                 timeout=httpx.Timeout(8.0, connect=2.0),
-                headers={"User-Agent": "gridtrade/0.1 research-dashboard"},
+                headers={"User-Agent": "binancetrade/0.1 research-dashboard"},
             )
         return self._node_client
 
@@ -186,7 +186,7 @@ class LiveMarket:
                 base_url=FAPI,
                 proxy=self.proxy,
                 timeout=httpx.Timeout(3.0, connect=1.5),
-                headers={"User-Agent": "gridtrade/0.1 research-dashboard"},
+                headers={"User-Agent": "binancetrade/0.1 research-dashboard"},
             )
         return self._client
 

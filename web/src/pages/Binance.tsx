@@ -566,7 +566,7 @@ export function Binance({ mode = 'account' }: { mode?: 'account' | 'execution' }
 
       <p className="text-[11px] leading-relaxed text-faint">
         说明：本页只读，所有下单/撤单仍需在东京节点上人工操作（`BINANCE_TRADING=0` 且 KILL 文件在位时，
-        适配器会直接拒绝写请求）。节点地址由服务端 `GRIDTRADE_BINANCE_NODE_URL` 配置，仅隧道地址可达。
+        适配器会直接拒绝写请求）。节点地址由服务端 `BINANCETRADE_BINANCE_NODE_URL` 配置，仅隧道地址可达。
       </p>
     </div>
   )

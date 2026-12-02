@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gridtrade"
+name = "binancetrade"
 version = "0.1.0"
 description = "Minute-level trading platform skeleton: strategy, OMS, simulated execution, replay research"
 requires-python = ">=3.12"
@@ -22,13 +22,13 @@ dependencies = [
 dev = ["pytest>=8.0", "hypothesis>=6.100"]
 
 [project.scripts]
-gridtrade = "gridtrade.research.cli:main"
+binancetrade = "binancetrade.research.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-gridtrade = ["py.typed"]
+binancetrade = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

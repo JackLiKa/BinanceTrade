@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from gridtrade.api.binance_node import (
+from binancetrade.api.binance_node import (
     DEFAULT_NODE_URL,
     BinanceNodeClient,
     BinanceNodeError,

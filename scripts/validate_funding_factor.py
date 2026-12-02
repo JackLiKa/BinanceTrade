@@ -178,11 +178,11 @@ def backtest(panel: pd.DataFrame, funding: pd.DataFrame, start: str, end: str,
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="https://bt.jacklika.com")
-    parser.add_argument("--token", default=os.environ.get("GRIDTRADE_TOKEN", ""))
+    parser.add_argument("--token", default=os.environ.get("BINANCETRADE_TOKEN", ""))
     parser.add_argument("--cost-bp", type=float, default=10.0)
     args = parser.parse_args()
     if not args.token:
-        raise SystemExit("set GRIDTRADE_TOKEN or --token")
+        raise SystemExit("set BINANCETRADE_TOKEN or --token")
     closes, funds = {}, {}
     for s in SYMBOLS:
         try:

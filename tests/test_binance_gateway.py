@@ -2,7 +2,7 @@
 
 import pytest
 
-from gridtrade.api.binance_gateway import BinanceGateway, BinanceGatewayError
+from binancetrade.api.binance_gateway import BinanceGateway, BinanceGatewayError
 
 
 def gateway(**kwargs) -> BinanceGateway:

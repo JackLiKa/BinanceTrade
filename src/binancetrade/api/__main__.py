@@ -1,4 +1,4 @@
-"""``python -m gridtrade.api`` starts the dashboard server."""
+"""``python -m binancetrade.api`` starts the dashboard server."""
 
 from __future__ import annotations
 

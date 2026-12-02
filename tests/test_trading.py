@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from gridtrade.api.trading import SECTOR_DEFAULT, TradingService
+from binancetrade.api.trading import SECTOR_DEFAULT, TradingService
 
 
 class FakeNode:

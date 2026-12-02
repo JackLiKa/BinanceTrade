@@ -10,8 +10,8 @@ from pathlib import Path
 import httpx
 import pandas as pd
 
-from gridtrade.api.config import Settings
-from gridtrade.api.pairs_paper import SECTORS
+from binancetrade.api.config import Settings
+from binancetrade.api.pairs_paper import SECTORS
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "research" / "data" / "us_daily"

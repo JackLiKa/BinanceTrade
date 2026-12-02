@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from gridtrade.api.tw_auth import TwAuthStore, safe_next
+from binancetrade.api.tw_auth import TwAuthStore, safe_next
 
 
 def make_store(tmp_path: Path) -> TwAuthStore:

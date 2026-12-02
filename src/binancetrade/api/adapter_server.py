@@ -2,7 +2,7 @@
 
 Runs on the WireGuard tunnel address only (default ``10.66.0.2:8100``) so nothing
 is reachable from the public internet. Deliberately dependency-light: stdlib
-``http.server`` + the :mod:`gridtrade.api.binance_futures` client.
+``http.server`` + the :mod:`binancetrade.api.binance_futures` client.
 
 Routes
 ------
@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from gridtrade.api.binance_futures import (
+from binancetrade.api.binance_futures import (
     ACTION_LABELS,
     BinanceFuturesClient,
     BinanceFuturesConfig,
@@ -36,10 +36,10 @@ from gridtrade.api.binance_futures import (
     fill_view,
     order_view,
 )
-from gridtrade.api.binance_gateway import BinanceGateway, BinanceGatewayError
-from gridtrade.api.binance_reconcile import Reconciler, build_from_env
+from binancetrade.api.binance_gateway import BinanceGateway, BinanceGatewayError
+from binancetrade.api.binance_reconcile import Reconciler, build_from_env
 
-logger = logging.getLogger("gridtrade.adapter")
+logger = logging.getLogger("binancetrade.adapter")
 
 _reconciler: Reconciler | None = None
 
@@ -61,7 +61,7 @@ def _recon() -> Reconciler | None:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "gridtrade-adapter/0.1"
+    server_version = "binancetrade-adapter/0.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: D401 - stdlib hook
         logger.info("%s - %s", self.address_string(), fmt % args)

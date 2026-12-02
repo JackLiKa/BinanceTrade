@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from gridtrade.domain.models import Position, Side, SymbolFilters
-from gridtrade.execution.oms import client_order_id
+from binancetrade.domain.models import Position, Side, SymbolFilters
+from binancetrade.execution.oms import client_order_id
 
 
 def test_align_price_rounds_toward_the_safe_side():
