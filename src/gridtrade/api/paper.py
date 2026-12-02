@@ -1,6 +1,6 @@
 """Real-time paper trading for a multi-symbol inventory grid portfolio.
 
-Market data comes from Gate.io USDT-margined perpetual futures (public REST,
+Market data comes from the Binance USDⓈ-M node/Public REST,
 reachable from the cloud host where Binance futures is blocked). One shared
 account holds cash, fees, funding and equity; every symbol runs its own grid but
 all of them consume the same margin pool. Funding is settled per symbol at the
@@ -196,46 +196,11 @@ class Feed(Protocol):
     def funding(self, symbol: str, limit: int = 10) -> list[dict[str, Any]]: ...
 
 
-class GateFeed:
-    """Public Gate.io USDT perpetual futures market data."""
-
-    BASE = "https://api.gateio.ws/api/v4"
-
-    def __init__(self) -> None:
-        self._client = httpx.Client(
-            base_url=self.BASE,
-            timeout=httpx.Timeout(8.0, connect=4.0),
-            headers={"User-Agent": "gridtrade/0.1 paper"},
-        )
-
-    def contract(self, symbol: str) -> dict[str, Any]:
-        response = self._client.get(f"/futures/usdt/contracts/{symbol}")
-        response.raise_for_status()
-        return response.json()
-
-    def tickers(self, symbols: list[str]) -> list[dict[str, Any]]:
-        response = self._client.get("/futures/usdt/tickers")
-        response.raise_for_status()
-        wanted = {name.upper() for name in symbols}
-        return [row for row in response.json() if str(row.get("contract", "")).upper() in wanted]
-
-    def funding(self, symbol: str, limit: int = 10) -> list[dict[str, Any]]:
-        response = self._client.get(
-            "/futures/usdt/funding_rate",
-            params={"contract": symbol, "limit": limit},
-        )
-        response.raise_for_status()
-        return response.json()
-
-    def close(self) -> None:
-        self._client.close()
-
-
 class NodeFeed:
     """Public Binance USDⓈ-M market data via the Tokyo execution node.
 
-    Used when ``GRIDTRADE_PAPER_SOURCE=binance``; no Binance API keys are needed
-    because the adapter only reads public market endpoints.
+    The adapter only reads public market endpoints; no Binance API keys are
+    needed for the paper feed.
     """
 
     def __init__(self, base_url: str) -> None:
@@ -391,10 +356,9 @@ class PaperEngine:
 
     def feed(self) -> Feed:
         if self._feed is None:
-            if self.config.source == "binance" and self.config.node_url:
-                self._feed = NodeFeed(self.config.node_url)
-            else:
-                self._feed = GateFeed()
+            if not self.config.node_url:
+                raise RuntimeError("Binance 节点地址未配置，模拟盘需要 GRIDTRADE_BINANCE_NODE_URL")
+            self._feed = NodeFeed(self.config.node_url)
         return self._feed
 
     def autostart(self) -> None:
@@ -1082,7 +1046,7 @@ class PaperEngine:
         except (ValueError, TypeError):
             pass
         # Data source is deployment configuration, not run state: keep the
-        # current env choice even when the database was written by GateFeed.
+        # current deployment choice.
         self.config = replace(
             self.config, source=initial_source, node_url=initial_node_url
         )

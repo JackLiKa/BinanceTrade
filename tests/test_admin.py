@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from gridtrade.api.admin import AdminAuth, AdminError, AdminService
-from gridtrade.api.config import LiveConfig, PaperConfig, Settings
+from gridtrade.api.config import PaperConfig, Settings
 
 
 class FakeStore:
@@ -21,25 +21,6 @@ class FakeStore:
         return [{"ts": "2026-01-01T00:00:00Z", "action": a, "detail": d} for a, d in self.events[-limit:]]
 
 
-class FakeLive:
-    def __init__(self) -> None:
-        self.config: LiveConfig | None = None
-
-    def masked_config(self) -> dict:
-        cfg = self.config or LiveConfig()
-        return {
-            "enabled": cfg.enabled,
-            "trading_enabled": cfg.trading_enabled,
-            "configured": cfg.configured,
-            "api_key_hint": "…" + cfg.api_key[-4:] if cfg.api_key else "",
-            "max_notional": cfg.max_notional,
-            "max_order_notional": cfg.max_order_notional,
-            "max_position_notional": cfg.max_position_notional,
-            "max_open_orders": cfg.max_open_orders,
-        }
-
-    def update_config(self, config: LiveConfig) -> None:
-        self.config = config
 
 
 class FakePaper:
@@ -65,21 +46,19 @@ class FakePaper:
         return self.snapshot()
 
 
-def make_service(tmp_path: Path) -> tuple[AdminService, FakeLive, FakePaper, FakeStore]:
+def make_service(tmp_path: Path) -> tuple[AdminService, FakePaper, FakeStore]:
     settings = Settings(
         data_dir=tmp_path / "data",
         var_dir=tmp_path / "var",
         web_dir=tmp_path / "dist",
         token="panel-token",
         env_path=tmp_path / ".env",
-        live=LiveConfig(),
         paper=PaperConfig(),
     )
     store = FakeStore()
-    live = FakeLive()
     paper = FakePaper()
-    service = AdminService(settings, store, live, paper)
-    return service, live, paper, store
+    service = AdminService(settings, store, paper)
+    return service, paper, store
 
 
 def test_default_credentials_and_session(tmp_path: Path) -> None:
@@ -110,37 +89,8 @@ def test_password_change_rejects_default_and_old_password(tmp_path: Path) -> Non
     assert auth.login("admin", "newpass")
 
 
-def test_admin_can_write_live_config_to_env(tmp_path: Path) -> None:
-    service, live, _, _ = make_service(tmp_path)
-    config = service.save_live(
-        {
-            "api_key": "abc123",
-            "api_secret": "secret",
-            "enabled": True,
-            "max_notional": 3210,
-            "max_order_notional": 123,
-        }
-    )
-    assert config["enabled"] is True
-    assert live.config is not None and live.config.api_key == "abc123"
-    text = (tmp_path / ".env").read_text(encoding="utf-8")
-    assert "GATE_API_KEY=abc123" in text
-    assert "GATE_API_SECRET=secret" in text
-    assert "GRIDTRADE_LIVE_ENABLED=1" in text
-    assert "GRIDTRADE_LIVE_MAX_NOTIONAL=3210" in text
-
-
-def test_admin_trading_requires_confirmation(tmp_path: Path) -> None:
-    service, _, _, _ = make_service(tmp_path)
-    service.save_live({"api_key": "abc", "api_secret": "secret", "enabled": True})
-    with pytest.raises(AdminError):
-        service.save_live({"trading_enabled": True})
-    service.save_live({"trading_enabled": True, "confirm_trading": True})
-    assert "GRIDTRADE_LIVE_TRADING=1" in (tmp_path / ".env").read_text(encoding="utf-8")
-
-
 def test_admin_can_update_paper_symbols_and_reset(tmp_path: Path) -> None:
-    service, _, paper, _ = make_service(tmp_path)
+    service, paper, _ = make_service(tmp_path)
     result = service.save_paper(
         {"symbols": ["SKHY_USDT", "GOOGL_USDT"], "capital": 5000, "levels": 10}
     )
@@ -152,7 +102,7 @@ def test_admin_can_update_paper_symbols_and_reset(tmp_path: Path) -> None:
 
 
 def test_token_rotation_updates_var_and_env(tmp_path: Path) -> None:
-    service, _, _, _ = make_service(tmp_path)
+    service, _, _ = make_service(tmp_path)
     result = service.rotate_token()
     token = result["token"]
     assert (tmp_path / "var" / "token").read_text(encoding="utf-8").strip() == token

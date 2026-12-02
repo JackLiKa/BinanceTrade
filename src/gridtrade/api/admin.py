@@ -5,8 +5,8 @@ own username/password (preset ``admin`` / ``admin``) and its own httpOnly sessio
 cookie. The default password must be changed after first login; the page shows a
 warning until it is.
 
-Admin writes go through the same live/paper services used by the panel, so all
-existing locks (paper, live trading, risk limits, kill switch) still apply.
+Admin writes go through the same paper service used by the panel, so the
+existing paper locks and kill switch still apply.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .config import LiveConfig, Settings
-from .live_gate import LiveError, LiveService, write_env_file
+from .config import Settings
+from .envfile import write_env_file
 
 ADMIN_COOKIE = "gt_admin"
 SESSION_TTL = 12 * 3600
@@ -165,13 +165,11 @@ class AdminService:
         self,
         settings: Settings,
         store: Any,
-        live_service: LiveService,
         paper: Any,
         auth: AdminAuth | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
-        self.live_service = live_service
         self.paper = paper
         self.auth = auth or AdminAuth(settings.var_dir / "admin.db")
 
@@ -195,54 +193,8 @@ class AdminService:
                 "realized": (paper.get("account") or {}).get("realized"),
                 "config": paper.get("config"),
             },
-            "live": self.live_service.masked_config(),
             "audit": self.store.list_audit(limit=30) if hasattr(self.store, "list_audit") else [],
         }
-
-    # -- live config -----------------------------------------------------
-
-    def save_live(self, payload: dict[str, Any]) -> dict[str, Any]:
-        cfg: LiveConfig = self.settings.live
-        updates: dict[str, str | None] = {}
-        if payload.get("clear_credentials"):
-            cfg = replace(cfg, api_key="", api_secret="")
-            updates["GATE_API_KEY"] = None
-            updates["GATE_API_SECRET"] = None
-        if payload.get("api_key") is not None:
-            value = str(payload["api_key"]).strip()
-            cfg = replace(cfg, api_key=value)
-            updates["GATE_API_KEY"] = value or None
-        if payload.get("api_secret") is not None:
-            value = str(payload["api_secret"]).strip()
-            cfg = replace(cfg, api_secret=value)
-            updates["GATE_API_SECRET"] = value or None
-        if payload.get("enabled") is not None:
-            cfg = replace(cfg, enabled=bool(payload["enabled"]))
-            updates["GRIDTRADE_LIVE_ENABLED"] = "1" if payload["enabled"] else "0"
-        if payload.get("trading_enabled") is not None:
-            trading = bool(payload["trading_enabled"])
-            if trading and not payload.get("confirm_trading"):
-                raise AdminError("开启实盘下单需要二次确认")
-            if trading and not cfg.configured:
-                raise AdminError("先保存 API Key/Secret 再开启下单")
-            cfg = replace(cfg, trading_enabled=trading)
-            updates["GRIDTRADE_LIVE_TRADING"] = "1" if trading else "0"
-        for field, env in (
-            ("max_notional", "GRIDTRADE_LIVE_MAX_NOTIONAL"),
-            ("max_order_notional", "GRIDTRADE_LIVE_MAX_ORDER_NOTIONAL"),
-            ("max_position_notional", "GRIDTRADE_LIVE_MAX_POSITION_NOTIONAL"),
-            ("max_open_orders", "GRIDTRADE_LIVE_MAX_OPEN_ORDERS"),
-        ):
-            if payload.get(field) is not None:
-                value = float(payload[field]) if field != "max_open_orders" else int(payload[field])
-                cfg = replace(cfg, **{field: value})  # type: ignore[arg-type]
-                updates[env] = str(value)
-        if updates:
-            write_env_file(self.settings.env_path, updates)
-        self.settings.live = cfg
-        self.live_service.update_config(cfg)
-        self.store.audit("admin.live_config", "updated")
-        return self.live_service.masked_config()
 
     # -- paper config ----------------------------------------------------
 

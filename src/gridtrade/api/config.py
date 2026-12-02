@@ -121,7 +121,7 @@ class PaperConfig:
 
     enabled: bool = False
     autostart: bool = False
-    source: str = "gate"
+    source: str = "binance"
     node_url: str = ""
     symbols: list[str] = field(
         default_factory=lambda: ["SKHY_USDT", "SPCX_USDT", "GOOGL_USDT", "AMGN_USDT"]
@@ -143,7 +143,7 @@ class PaperConfig:
         return cls(
             enabled=_env_bool("GRIDTRADE_PAPER_ENABLED", True),
             autostart=_env_bool("GRIDTRADE_PAPER_AUTOSTART", True),
-            source=os.environ.get("GRIDTRADE_PAPER_SOURCE", "gate").strip().lower(),
+            source="binance",
             node_url=os.environ.get("GRIDTRADE_BINANCE_NODE_URL", "").strip().rstrip("/"),
             symbols=_symbols(),
             capital=_as_float("GRIDTRADE_PAPER_CAPITAL", 10_000.0),
@@ -160,41 +160,6 @@ class PaperConfig:
         )
 
 
-@dataclass(slots=True)
-class LiveConfig:
-    """Gate USDT futures live account. Trading stays locked unless explicitly enabled."""
-
-    enabled: bool = False
-    trading_enabled: bool = False
-    exchange: str = "gate"
-    api_key: str = ""
-    api_secret: str = ""
-    subaccount: str = ""
-    max_notional: float = 5_000.0
-    max_order_notional: float = 1_000.0
-    max_position_notional: float = 3_000.0
-    max_open_orders: int = 20
-    poll_seconds: float = 15.0
-
-    @property
-    def configured(self) -> bool:
-        return bool(self.api_key and self.api_secret)
-
-    @classmethod
-    def from_env(cls) -> LiveConfig:
-        return cls(
-            enabled=_env_bool("GRIDTRADE_LIVE_ENABLED", False),
-            trading_enabled=_env_bool("GRIDTRADE_LIVE_TRADING", False),
-            exchange=os.environ.get("GRIDTRADE_LIVE_EXCHANGE", "gate").strip().lower(),
-            api_key=os.environ.get("GATE_API_KEY", "").strip(),
-            api_secret=os.environ.get("GATE_API_SECRET", "").strip(),
-            subaccount=os.environ.get("GRIDTRADE_LIVE_SUBACCOUNT", "").strip(),
-            max_notional=_as_float("GRIDTRADE_LIVE_MAX_NOTIONAL", 5_000.0),
-            max_order_notional=_as_float("GRIDTRADE_LIVE_MAX_ORDER_NOTIONAL", 1_000.0),
-            max_position_notional=_as_float("GRIDTRADE_LIVE_MAX_POSITION_NOTIONAL", 3_000.0),
-            max_open_orders=_as_int("GRIDTRADE_LIVE_MAX_OPEN_ORDERS", 20),
-            poll_seconds=max(3.0, _as_float("GRIDTRADE_LIVE_POLL_SECONDS", 15.0)),
-        )
 
 
 @dataclass(slots=True)
@@ -252,7 +217,6 @@ class Settings:
         ]
     )
     paper: PaperConfig = field(default_factory=PaperConfig)
-    live: LiveConfig = field(default_factory=LiveConfig)
     env_path: Path = field(default_factory=default_env_path)
 
     def __post_init__(self) -> None:
@@ -314,6 +278,5 @@ class Settings:
                 if item.strip()
             ],
             paper=PaperConfig.from_env(),
-            live=LiveConfig.from_env(),
             env_path=default_env_path(),
         )

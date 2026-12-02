@@ -43,33 +43,17 @@ BINANCE_FAPI = {
     "/fapi/v1/leverageBracket": "Binance USDⓈ-M Futures · Notional and Leverage Brackets",
 }
 
-GATE_FUTURES = {
-    "/futures/{settle}/contracts/{contract}": "Gate API v4 · Futures · Get a single contract",
-    "/futures/{settle}/contracts": "Gate API v4 · Futures · Get contracts",
-    "/futures/{settle}/tickers": "Gate API v4 · Futures · Get tickers",
-    "/futures/{settle}/funding_rate": "Gate API v4 · Futures · Get funding rate history",
-    # private account endpoints used by the live integration
-    "/futures/{settle}/accounts": "Gate API v4 · Futures · Get futures account",
-    "/futures/{settle}/positions": "Gate API v4 · Futures · Get user position list",
-    "/futures/{settle}/positions/{contract}/leverage": "Gate API v4 · Futures · Update position leverage",
-    "/futures/{settle}/orders": "Gate API v4 · Futures · Query/place/cancel orders",
-    "/futures/{settle}/orders/{order_id}": "Gate API v4 · Futures · Cancel an order",
-    "/futures/{settle}/my_trades": "Gate API v4 · Futures · Query personal trading records",
-    "/futures/{settle}/account_book": "Gate API v4 · Futures · Query account change history",
-    "/futures/{settle}/fee": "Gate API v4 · Futures · Query trading fee rates",
-}
+
 
 # ``10.66.0.2`` is not an exchange: it is the internal WireGuard address of the
 # Tokyo execution node that the panel proxies to (never a public endpoint).
 ALLOWED_HOSTS = {
     "fapi.binance.com",
-    "api.gateio.ws",
     "10.66.0.2",
 }
 
 SOURCE_FILES = [
     ROOT / "src/gridtrade/api/live.py",
-    ROOT / "src/gridtrade/api/live_gate.py",
     ROOT / "src/gridtrade/api/paper.py",
     ROOT / "src/gridtrade/api/binance_futures.py",
     ROOT / "src/gridtrade/api/binance_node.py",
@@ -95,7 +79,7 @@ def _paths(text: str) -> set[str]:
 
 
 def test_every_external_endpoint_is_documented() -> None:
-    documented = set(BINANCE_FAPI) | set(GATE_FUTURES)
+    documented = set(BINANCE_FAPI)
     seen: set[str] = set()
     for file in SOURCE_FILES:
         text = file.read_text(encoding="utf-8")
