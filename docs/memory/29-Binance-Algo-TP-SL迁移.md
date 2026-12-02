@@ -55,3 +55,16 @@ pytest 175 项通过
 ```
 
 尚未用真实 STOP_MARKET 下单验证；需要用小仓位/测试环境确认触发和撤单。
+
+## 真实小单验证（2026-12-02）
+
+- 标的：MUUSDT
+- 类型：BUY STOP_MARKET（无持仓，远端不会触发）
+- 数量：0.01（该合约 step/min）
+- 触发价：1071.12（当时 mark 约 714.07）
+- 结果：
+  - `POST /fapi/v1/algoOrder` → 200，algoId=2000001791467915
+  - `GET /fapi/v1/openAlgoOrders` → 可见该单
+  - `DELETE /fapi/v1/algoOrder` → 200 success
+  - 再次查询 → `[]`
+- 第一次尝试 0.001 数量返回 `-1111 Precision`，被网关包装成 502；已改为透传 4xx 原始错误。

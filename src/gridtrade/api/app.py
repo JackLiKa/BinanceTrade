@@ -1186,7 +1186,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             return fn()
         except BinanceNodeError as exc:
-            raise HTTPException(status_code=502, detail=f"执行节点错误: {exc.msg}") from exc
+            status = exc.status if 400 <= exc.status < 500 else 502
+            suffix = f" (code={exc.code})" if exc.code not in (None, "") else ""
+            raise HTTPException(
+                status_code=status, detail=f"执行节点错误: {exc.msg}{suffix}"
+            ) from exc
 
     @app.get("/api/pairs/portfolio/status", dependencies=guarded)
     async def portfolio_status() -> dict[str, Any]:
