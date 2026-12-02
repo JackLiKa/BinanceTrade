@@ -38,6 +38,8 @@ BINANCE_FAPI = {
     "/fapi/v1/commissionRate": "Binance USDⓈ-M Futures · User Commission Rate",
     # signed trading (locked behind BINANCE_TRADING + kill switch + confirm)
     "/fapi/v1/order": "Binance USDⓈ-M Futures · New/Query/Cancel Order",
+    "/fapi/v1/algoOrder": "Binance USDⓈ-M Futures · Conditional/Algo Order (STOP/TP/TRAILING)",
+    "/fapi/v1/openAlgoOrders": "Binance USDⓈ-M Futures · Current Open Algo Orders",
     "/fapi/v1/allOpenOrders": "Binance USDⓈ-M Futures · Cancel All Open Orders",
     "/fapi/v1/leverage": "Binance USDⓈ-M Futures · Change Initial Leverage",
     "/fapi/v1/leverageBracket": "Binance USDⓈ-M Futures · Notional and Leverage Brackets",

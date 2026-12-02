@@ -225,13 +225,22 @@ def order_view(order: dict[str, Any]) -> dict[str, Any]:
     side = str(order.get("side") or "")
     position_side = order.get("positionSide")
     reduce_only = bool(order.get("reduceOnly"))
-    price = _opt_float(order.get("price")) or _opt_float(order.get("avgPrice")) or 0.0
-    qty = _opt_float(order.get("origQty")) or 0.0
+    is_algo = order.get("algoId") is not None
+    price = (
+        _opt_float(order.get("triggerPrice"))
+        or _opt_float(order.get("price"))
+        or _opt_float(order.get("avgPrice"))
+        or 0.0
+    )
+    qty = _opt_float(order.get("origQty")) or _opt_float(order.get("quantity")) or 0.0
     executed = _opt_float(order.get("executedQty")) or 0.0
     action = classify_action(side, position_side, reduce_only)
     return {
-        "orderId": order.get("orderId"),
-        "clientOrderId": order.get("clientOrderId"),
+        "orderId": order.get("orderId") or order.get("algoId"),
+        "algoId": order.get("algoId"),
+        "clientOrderId": order.get("clientOrderId") or order.get("clientAlgoId"),
+        "triggerPrice": order.get("triggerPrice"),
+        "algoType": order.get("algoType"),
         "symbol": order.get("symbol"),
         "side": side,
         "positionSide": position_side,
@@ -716,6 +725,7 @@ class BinanceFuturesClient:
         client_order_id: str | None = None,
         confirm: bool = False,
         position_side: str | None = None,
+        close_position: bool = False,
     ) -> dict[str, Any]:
         """Place one live order after every lock and risk control passes.
 
@@ -742,9 +752,22 @@ class BinanceFuturesClient:
         except (TypeError, ValueError) as exc:
             raise BinanceError("qty/price must be numeric", code=-1) from exc
         if not math.isfinite(qty_value) or qty_value <= 0.0:
-            raise BinanceError(f"qty must be positive, got {qty!r}", code=-1)
+            if not (close_position and type_u in {"STOP_MARKET", "TAKE_PROFIT_MARKET", "TRAILING_STOP_MARKET", "STOP", "TAKE_PROFIT"}):
+                raise BinanceError(f"qty must be positive, got {qty!r}", code=-1)
         if side_u not in {"BUY", "SELL"}:
             raise BinanceError(f"side must be BUY or SELL, got {side!r}", code=-1)
+        if type_u in {"STOP_MARKET", "TAKE_PROFIT_MARKET", "TRAILING_STOP_MARKET", "STOP", "TAKE_PROFIT"}:
+            # Conditional types belong to the Algo Order API since 2025-12-09.
+            if price_value is None and type_u == "STOP_MARKET" or price_value is None and type_u == "TAKE_PROFIT_MARKET":
+                raise BinanceError("TP/SL requires trigger price", code=-1)
+            return self.place_algo_order(
+                symbol_u, side_u, qty_value,
+                order_type=type_u, trigger_price=price_value,
+                reduce_only=reduce_only, confirm=confirm,
+                position_side=position_side,
+                client_algo_id=client_order_id,
+                close_position=close_position,
+            )
         if type_u not in {"LIMIT", "MARKET"}:
             raise BinanceError(
                 f"unsupported order_type {order_type!r} (production adapter: LIMIT/MARKET)",
@@ -836,6 +859,120 @@ class BinanceFuturesClient:
             result.get("orderId"),
         )
         return result
+
+    def place_algo_order(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        *,
+        order_type: str,
+        trigger_price: float | None = None,
+        reduce_only: bool = False,
+        close_position: bool = False,
+        client_algo_id: str | None = None,
+        confirm: bool = False,
+        position_side: str | None = None,
+        working_type: str = "CONTRACT_PRICE",
+    ) -> dict[str, Any]:
+        """Place a conditional order through Binance's Algo Order endpoint.
+
+        Since the 2025-12-09 migration, STOP_MARKET / TAKE_PROFIT_MARKET /
+        TRAILING_STOP_MARKET must go to ``/fapi/v1/algoOrder``; the old
+        ``/fapi/v1/order`` returns ``-4120``.  The field is ``triggerPrice``
+        (not ``stopPrice``), and the response id is ``algoId``.
+        """
+        self._ensure_trading(confirm=confirm)
+        cfg = self.cfg
+        symbol_u = symbol.strip().upper()
+        side_u = side.strip().upper()
+        type_u = order_type.strip().upper()
+        allowed = {"STOP_MARKET", "TAKE_PROFIT_MARKET", "TRAILING_STOP_MARKET", "STOP", "TAKE_PROFIT"}
+        if type_u not in allowed:
+            raise BinanceError(
+                f"algo order_type must be one of {sorted(allowed)}, got {order_type!r}",
+                code=-1,
+            )
+        if trigger_price is None or not math.isfinite(float(trigger_price)) or float(trigger_price) <= 0:
+            raise BinanceError("algo order requires a positive trigger_price", code=-1)
+        trigger = float(trigger_price)
+        if side_u not in {"BUY", "SELL"}:
+            raise BinanceError(f"side must be BUY or SELL, got {side!r}", code=-1)
+        qty_value = abs(float(qty or 0.0))
+        if close_position:
+            position = self.position_for(symbol_u, position_side)
+            qty_value = abs(position)
+            if qty_value <= 0:
+                raise BinanceError("closePosition=true but no position to close", code=-1)
+            reduce_only = True
+        if not math.isfinite(qty_value) or qty_value <= 0:
+            raise BinanceError("algo order requires positive quantity", code=-1)
+        notional = qty_value * trigger
+        if notional > cfg.max_order_notional:
+            raise BinanceError(
+                f"algo notional {notional:.2f} exceeds limit {cfg.max_order_notional:.2f}",
+                code=-1,
+            )
+        if len(self.open_algo_orders()) >= cfg.max_open_orders:
+            raise BinanceError(
+                f"open algo orders already at limit {cfg.max_open_orders}", code=-1
+            )
+        params: dict[str, Any] = {
+            "symbol": symbol_u,
+            "side": side_u,
+            "type": type_u,
+            "algoType": "CONDITIONAL",
+            "triggerPrice": _num_str(trigger),
+            "quantity": _num_str(qty_value),
+            "workingType": working_type.strip().upper(),
+        }
+        mode = (cfg.position_mode or "auto").strip().lower()
+        requested = position_side.strip().upper() if position_side else None
+        if requested:
+            if requested not in {"LONG", "SHORT"}:
+                raise BinanceError("position_side must be LONG or SHORT", code=-1)
+            mode = "hedge"
+        if mode == "auto":
+            try:
+                mode = "hedge" if self.dual_side_position() else "oneway"
+            except BinanceError:
+                mode = "oneway"
+        if mode == "hedge":
+            if requested is None:
+                requested = "SHORT" if side_u == "SELL" else "LONG"
+            params["positionSide"] = requested
+        else:
+            params["reduceOnly"] = "true" if reduce_only else "false"
+        if close_position:
+            # Algo endpoint does not honour closePosition; quantity + reduceOnly is used.
+            params.pop("closePosition", None)
+        if client_algo_id:
+            params["clientAlgoId"] = client_algo_id[:36]
+        result = _as_dict(self._request("POST", "/fapi/v1/algoOrder", params, signed=True))
+        logger.info(
+            "Binance algo order submitted: %s %s %s trigger=%s qty=%s algoId=%s",
+            symbol_u, side_u, type_u, trigger, qty_value, result.get("algoId"),
+        )
+        return result
+
+    def open_algo_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        params = {"symbol": symbol.strip().upper()} if symbol else None
+        payload = _as_dict(self._request("GET", "/fapi/v1/openAlgoOrders", params, signed=True))
+        return _as_list(payload.get("orders") if isinstance(payload, dict) else payload)
+
+    def cancel_algo_order(self, symbol: str, algo_id: int | str) -> dict[str, Any]:
+        self._ensure_trading()
+        params = {"symbol": symbol.strip().upper(), "algoId": algo_id}
+        return _as_dict(self._request("DELETE", "/fapi/v1/algoOrder", params, signed=True))
+
+    def position_for(self, symbol: str, position_side: str | None = None) -> float:
+        for row in self.positions_nonzero():
+            if str(row.get("symbol")) != symbol:
+                continue
+            if position_side and str(row.get("positionSide", "")) not in {position_side, "BOTH"}:
+                continue
+            return float(row.get("positionAmt") or 0.0)
+        return 0.0
 
     def cancel_order(self, symbol: str, order_id: int | str) -> dict[str, Any]:
         """``DELETE /fapi/v1/order``: cancel one order (still gated)."""

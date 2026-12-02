@@ -395,6 +395,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if route == "/open_orders":
                     rows = [order_view(row) for row in client.open_orders(symbol)]
+                    try:
+                        rows += [order_view(row) for row in client.open_algo_orders(symbol)]
+                    except BinanceError:
+                        pass
+                    self._send(HTTPStatus.OK, {"ok": True, "orders": rows})
+                    return
+                if route == "/open_algo_orders":
+                    rows = [order_view(row) for row in client.open_algo_orders(symbol)]
                     self._send(HTTPStatus.OK, {"ok": True, "orders": rows})
                     return
                 if route == "/orders":
@@ -490,12 +498,16 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/cancel":
             symbol = str(payload.get("symbol", ""))
             order_id = payload.get("orderId")
+            algo_id = payload.get("algoId")
             ok = bool(payload.get("confirm", False))
             try:
                 with _client() as client:
                     if not ok:
                         raise BinanceError("cancel confirmation missing: pass confirm=true", code=-1)
-                    result = client.cancel_order(symbol, order_id)
+                    if algo_id is not None or payload.get("algo"):
+                        result = client.cancel_algo_order(symbol, algo_id or order_id)
+                    else:
+                        result = client.cancel_order(symbol, order_id)
                 recon = _recon()
                 if recon is not None:
                     recon.ledger.mark_closed(order_id, str(result.get("status") or "CANCELED"))
@@ -515,6 +527,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not ok:
                         raise BinanceError("cancel confirmation missing: pass confirm=true", code=-1)
                     result = client.cancel_all(symbol)
+                    for algo in client.open_algo_orders(symbol):
+                        try:
+                            client.cancel_algo_order(symbol, algo.get("algoId"))
+                        except BinanceError:
+                            pass
                 recon = _recon()
                 if recon is not None:
                     for key in list(recon.ledger.open_entries()):
@@ -532,19 +549,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             with _client() as client:
+                order_type = str(payload.get("type", "LIMIT")).upper()
+                trigger = payload.get("triggerPrice") or payload.get("stopPrice") or payload.get("price")
                 order = client.place_order(
                     symbol=str(payload.get("symbol", "")),
                     side=str(payload.get("side", "")),
                     qty=float(payload.get("qty", 0) or 0),
-                    order_type=str(payload.get("type", "LIMIT")),
-                    price=payload.get("price"),
+                    order_type=order_type,
+                    price=trigger,
                     time_in_force=str(payload.get("tif", "GTC")),
                     reduce_only=bool(payload.get("reduce_only", False)),
                     confirm=bool(payload.get("confirm", False)),
                     position_side=payload.get("positionSide"),
+                    client_order_id=payload.get("clientAlgoId") or payload.get("clientOrderId"),
+                    close_position=bool(payload.get("closePosition", False)),
                 )
                 recon = _recon()
-                if recon is not None:
+                if recon is not None and order_type not in {
+                    "STOP_MARKET", "TAKE_PROFIT_MARKET", "TRAILING_STOP_MARKET", "STOP", "TAKE_PROFIT"
+                }:
                     recon.ledger.record_order(order)
                 self._send(HTTPStatus.OK, {"ok": True, "order": order})
         except BinanceError as exc:

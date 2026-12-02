@@ -794,3 +794,40 @@ def test_cost_report_uses_fee_assumptions_and_flags_spacing() -> None:
     health = client.health()
     assert "cost" in health
     assert health["cost"]["round_trip_maker_bp"] == pytest.approx(4.4)
+
+
+def test_stop_market_uses_algo_order_endpoint_and_trigger_price() -> None:
+    """Regression for Binance -4120: conditional orders moved to algoOrder."""
+    seen: list[httpx.Request] = []
+    routes: dict[tuple[str, str], Responder] = {
+        ("GET", "/fapi/v1/ticker/bookTicker"): BOOK_TICKER,
+        ("GET", "/fapi/v1/openAlgoOrders"): {"orders": []},
+        ("POST", "/fapi/v1/algoOrder"): {
+            "algoId": 99,
+            "symbol": "BTCUSDT",
+            "status": "NEW",
+        },
+    }
+    client = make_client(handler_for(routes, seen))
+    result = client.place_order(
+        "BTCUSDT", "SELL", 0.001,
+        price=49000.0,
+        order_type="STOP_MARKET",
+        reduce_only=True,
+        client_order_id="sl-1",
+        confirm=True,
+    )
+    assert result["algoId"] == 99
+    posts = [r for r in seen if r.method == "POST"]
+    assert len(posts) == 1
+    request = posts[0]
+    assert request.url.path == "/fapi/v1/algoOrder"
+    body = dict(pairs(request.content))
+    assert body["type"] == "STOP_MARKET"
+    assert body["algoType"] == "CONDITIONAL"
+    assert float(body["triggerPrice"]) == pytest.approx(49000.0)
+    assert "stopPrice" not in body
+    assert body["reduceOnly"] == "true"
+    assert body["clientAlgoId"] == "sl-1"
+    assert body["workingType"] == "CONTRACT_PRICE"
+    assert body["signature"] == expected_signature(pairs(request.content))

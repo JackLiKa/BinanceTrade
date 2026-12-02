@@ -34,6 +34,7 @@ WRITE_PREFIXES: dict[str, tuple[str, ...]] = {
     "spot": ("/api/v3/order", "/api/v3/openOrders", "/api/v3/allOrders"),
     "usdm": (
         "/fapi/v1/order",
+        "/fapi/v1/algoOrder",
         "/fapi/v1/allOpenOrders",
         "/fapi/v1/leverage",
         "/fapi/v1/positionSide/dual",
