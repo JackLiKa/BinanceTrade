@@ -1784,7 +1784,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="not found")
         if path:
             target = (web_root / path).resolve()
-            if target.is_file() and web_root in target.parents:
+            # 目录请求（如 /download/）要返回目录下的 index.html，
+            # 否则会落到 SPA 首页，被前端登录守卫接管，出现「点下载跳登录」的死循环。
+            if target.is_dir() and (target / "index.html").is_file():
+                target = (target / "index.html").resolve()
+            if target.is_file() and (target == web_root or web_root in target.parents):
                 cache = (
                     "public, max-age=31536000, immutable"
                     if path.startswith("assets/")
