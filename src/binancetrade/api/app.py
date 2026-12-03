@@ -1521,6 +1521,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "seconds_since_ok": round(time.time() - last_ok, 1) if last_ok else None,
                 "interval": 900}
 
+    @app.get("/api/public/news", include_in_schema=False)
+    async def public_news(limit: int = Query(30, ge=1, le=200),
+                          only_key: bool = Query(False)) -> dict[str, Any]:
+        """手机端「头条」页数据：按时间倒序，可选只看 importance ≥2。"""
+        svc = trade_or_503()
+        with svc._connect() as conn:
+            svc._news_ddl(conn)
+            sql = ("SELECT ts,title,source,symbols,sentiment,importance,channel,url,kind"
+                   " FROM news")
+            if only_key:
+                sql += " WHERE importance >= 2"
+            sql += " ORDER BY ts DESC LIMIT ?"
+            rows = [dict(r) for r in conn.execute(sql, (limit,))]
+        return {"count": len(rows), "ts": __import__("time").time(), "rows": rows}
+
     @app.get("/api/trade/shadow", dependencies=guarded)
     async def trade_shadow(limit: int = Query(20)) -> dict[str, Any]:
         svc = trade_or_503()
