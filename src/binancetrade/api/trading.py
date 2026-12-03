@@ -1011,6 +1011,93 @@ class TradingService(ExtraMixin, SyncMixin):
                 pass
             self._stop.wait(5)
 
+    # -- 运行记录：任务执行 + 每轮推理链 ---------------------------------
+    def record_task_run(self, summary: str, steps: list | None = None,
+                        status: str = "ok", kind: str = "cron") -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS task_runs ("
+                " id INTEGER PRIMARY KEY, ts REAL, kind TEXT, status TEXT,"
+                " summary TEXT, steps TEXT);"
+            )
+            cur = conn.execute(
+                "INSERT INTO task_runs(ts,kind,status,summary,steps) VALUES(?,?,?,?,?)",
+                (time.time(), kind, status, summary[:800],
+                 json.dumps(steps or [], ensure_ascii=False)[:6000]),
+            )
+            return {"id": cur.lastrowid, "ts": time.time()}
+
+    def task_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS task_runs ("
+                " id INTEGER PRIMARY KEY, ts REAL, kind TEXT, status TEXT,"
+                " summary TEXT, steps TEXT);"
+            )
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM task_runs ORDER BY id DESC LIMIT ?", (limit,))]
+        for r in rows:
+            try:
+                r["steps"] = json.loads(r.get("steps") or "[]")
+            except Exception:  # noqa: BLE001
+                r["steps"] = []
+        return rows
+
+    def round_reports(self, limit: int = 8) -> list[dict[str, Any]]:
+        """把每轮决策还原成人能读的推理链：扫了什么、谁触发、卡在哪、做了什么。"""
+        with self._connect() as conn:
+            runs = [dict(r) for r in conn.execute(
+                "SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit + 1,))]
+        out: list[dict[str, Any]] = []
+        for i, run in enumerate(runs[:limit]):
+            start = float(run["ts"])
+            end = float(runs[i - 1]["ts"]) if i > 0 else (start + 900)
+            with self._connect() as conn:
+                signals = [dict(r) for r in conn.execute(
+                    "SELECT symbol, side, basis_pct, quote_volume, triggered, skip_reason"
+                    " FROM signals WHERE ts BETWEEN ? AND ? ORDER BY ABS(COALESCE(basis_pct,0)) DESC",
+                    (start - 30, start + 60))]
+                decisions = [dict(r) for r in conn.execute(
+                    "SELECT symbol, side, result, reasons FROM decisions"
+                    " WHERE ts BETWEEN ? AND ? ORDER BY id", (start, end))]
+                orders = [dict(r) for r in conn.execute(
+                    "SELECT symbol, side, position_side, type, qty, price, status, error"
+                    " FROM orders WHERE ts BETWEEN ? AND ? ORDER BY id", (start, end))]
+                trades = [dict(r) for r in conn.execute(
+                    "SELECT symbol, side, exit_price, pnl_net, exit_reason FROM trades"
+                    " WHERE exit_ts BETWEEN ? AND ?", (start, end))]
+            triggered = [s for s in signals if s.get("triggered")]
+            steps: list[str] = []
+            steps.append(f"扫描 {run.get('scanned', 0)} 个标的，用时 {run.get('duration_ms', 0)} 毫秒")
+            if triggered:
+                for s in triggered[:5]:
+                    steps.append(
+                        f"{s['symbol']} 触发：基差 {float(s.get('basis_pct') or 0):+.2f}%、"
+                        f"成交额 {float(s.get('quote_volume') or 0)/1e8:.2f} 亿，方向 {s.get('side')}")
+            else:
+                steps.append("本轮没有标的达到门槛")
+            for d in decisions[:6]:
+                verdict = "通过" if d.get("result") == "pass" else "未通过"
+                steps.append(f"{d.get('symbol') or '-'} 闸门{verdict}：{(d.get('reasons') or '全部校验通过')[:80]}")
+            for o in orders[:6]:
+                state = {"NEW": "已提交", "ERROR": "被拒", "FILLED": "已成交"}.get(str(o.get("status")), str(o.get("status")))
+                steps.append(f"下单 {o.get('symbol')} {o.get('type')} {state}"
+                             + (f"（{str(o.get('error'))[:40]}）" if o.get("error") else ""))
+            for t in trades:
+                steps.append(f"平仓 {t.get('symbol')} {t.get('exit_reason')} "
+                             f"净 {float(t.get('pnl_net') or 0):+.2f} U")
+            if run.get("error"):
+                steps.append(f"本轮报错：{str(run.get('error'))[:120]}")
+            out.append({
+                "ts": start, "scanned": run.get("scanned"), "triggered": run.get("triggered"),
+                "opened": run.get("opened"), "closed": run.get("closed"),
+                "duration_ms": run.get("duration_ms"), "error": run.get("error"),
+                "triggered_symbols": [{"symbol": s["symbol"], "side": s.get("side"),
+                                       "basis_pct": s.get("basis_pct")} for s in triggered[:5]],
+                "steps": steps,
+            })
+        return out
+
     # -- 多周期方向与关键支撑压力位 --------------------------------------
     def _structure(self, symbol: str) -> dict[str, Any]:
         """返回 4h 方向、1h 时机、以及最近支撑/压力位。"""

@@ -1377,6 +1377,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
+    @app.post("/api/trade/task/report", dependencies=guarded)
+    async def trade_task_report(payload: dict[str, Any]) -> dict[str, Any]:
+        svc = trade_or_503()
+        return await asyncio.to_thread(
+            svc.record_task_run, str(payload.get("summary") or ""),
+            payload.get("steps") or [], str(payload.get("status") or "ok"),
+            str(payload.get("kind") or "cron"))
+
+    @app.get("/api/trade/task/reports", dependencies=guarded)
+    async def trade_task_reports(limit: int = Query(20, ge=1, le=100)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().task_reports, limit)
+
+    @app.get("/api/public/rounds", tags=["public"])
+    async def public_rounds(limit: int = Query(8, ge=1, le=30)) -> dict[str, Any]:
+        """公开只读：每轮决策的推理链，供看板/手机端展示「这轮到底做了什么」。"""
+        svc = trade_or_503()
+        rounds = await asyncio.to_thread(svc.round_reports, limit)
+        tasks = await asyncio.to_thread(svc.task_reports, 10)
+        resp = JSONResponse({"rounds": rounds, "tasks": tasks})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.get("/api/trade/stats/legs", dependencies=guarded)
     async def trade_stats_legs(days: int = Query(30, ge=1, le=365)) -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503().stats_legs, days)
