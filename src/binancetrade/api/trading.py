@@ -12,6 +12,7 @@ import math
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -308,8 +309,27 @@ class TradingService(ExtraMixin, SyncMixin):
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"ts": _iso(), "event": event, **payload}, ensure_ascii=False) + "\n")
 
+    # 行情缓存：只缓存公共 GET，盘中高频重复调用（K 线/盘口/资金费）不必每次打接口
+    _GW_TTL = {
+        "/fapi/v1/klines": 45.0,
+        "/fapi/v1/depth": 5.0,
+        "/fapi/v1/premiumIndex": 20.0,
+        "/fapi/v1/ticker/24hr": 8.0,
+        "/futures/data/openInterestHist": 60.0,
+        "/futures/data/takerlongshortRatio": 30.0,
+        "/futures/data/globalLongShortAccountRatio": 30.0,
+    }
+    _GW_CACHE: dict[str, tuple[float, Any]] = {}
+
     def _gw(self, method: str, path: str, params: dict[str, Any] | None = None, *,
             signed: bool = False, confirm: bool = False) -> Any:
+        ttl = self._GW_TTL.get(path)
+        cache_key = ""
+        if method == "GET" and not signed and ttl:
+            cache_key = path + "|" + json.dumps(params or {}, sort_keys=True, ensure_ascii=False)
+            hit = self._GW_CACHE.get(cache_key)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
         payload = {
             "product": "usdm", "method": method, "path": path,
             "params": params or {}, "signed": signed, "confirm": confirm,
@@ -318,11 +338,16 @@ class TradingService(ExtraMixin, SyncMixin):
             response = self.node.gateway(payload)
         except BinanceNodeError:
             raise
+        data = None
         if isinstance(response, dict) and response.get("ok") is True:
-            return response.get("data")
-        if isinstance(response, dict) and response.get("data") is not None:
-            return response.get("data")
-        return response
+            data = response.get("data")
+        elif isinstance(response, dict) and response.get("data") is not None:
+            data = response.get("data")
+        if cache_key and data is not None:
+            if len(self._GW_CACHE) > 2000:
+                type(self)._GW_CACHE.clear()
+            self._GW_CACHE[cache_key] = (time.time(), data)
+        return data if data is not None else response
 
     def _read(self, path: str, params: dict[str, Any] | None = None) -> Any:
         return self._gw("GET", path, params, signed=True)
@@ -374,86 +399,122 @@ class TradingService(ExtraMixin, SyncMixin):
         except Exception:
             return {}
 
+    def _scan_symbol(self, row: dict[str, Any], filters: dict[str, Any],
+                     session_pre: str, now: float) -> dict[str, Any]:
+        """单个标的的扫描（纯取数，不写库），便于并发执行。"""
+        symbol = row["symbol"]
+        try:
+            ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
+            premium = self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
+        except Exception as exc:  # noqa: BLE001
+            return {"symbol": symbol, "sector": row["sector"], "error": str(exc)[:300]}
+        us_close, us_raw = self._us_quote(symbol)
+        perp = _num(ticker.get("lastPrice")) or _num(premium.get("markPrice"))
+        volume = _num(ticker.get("quoteVolume"), 0.0) or 0.0
+        funding = _num(premium.get("lastFundingRate"), 0.0) or 0.0
+        basis = ((perp / us_close - 1) * 100) if perp and us_close else None
+        basis_raw = basis
+        basis, adj_info = self._adjust_basis_for_crypto(symbol, basis, session_pre)
+        funding_apr = funding * 3 * 365 * 100
+        bias = int(row["bias"] or 0)
+        side = "LONG" if bias > 0 else "SHORT" if bias < 0 else (
+            "LONG" if basis is not None and basis < 0 else "SHORT" if basis is not None else None
+        )
+        session = session_pre
+        age_min = (us_raw or {}).get("age_minutes")
+        stale = bool(session == "rth" and age_min is not None and age_min > 15)
+        threshold = (BASIS_THRESHOLD if symbol in CORE_SYMBOLS else SATELLITE_THRESHOLD)
+        threshold += SESSION_EXTRA_THRESHOLD.get(session, 0.0)
+        # 高基差例外：成交额不足但基差极端 → 允许触发，数量减半
+        high_basis_exempt = bool(
+            basis is not None and abs(basis) >= HIGH_BASIS_PCT
+            and volume >= HIGH_BASIS_MIN_VOLUME)
+        triggered = int(
+            basis is not None and abs(basis) >= threshold
+            and (volume >= VOLUME_MIN or high_basis_exempt)
+            and session != "closed"
+        )
+        reason = None
+        if basis is None:
+            reason = "美股报价缺失"
+        elif abs(basis) < threshold:
+            reason = f"|basis|={abs(basis):.2f}% < {threshold}%（{'核心' if symbol in CORE_SYMBOLS else '卫星'}）"
+        elif volume < VOLUME_MIN and high_basis_exempt:
+            reason = None
+        elif volume < VOLUME_MIN:
+            reason = f"成交额 {volume:.0f} < {VOLUME_MIN:.0f}"
+        elif stale:
+            reason = f"美股报价过期 {age_min:.0f} 分钟（盘中必须有实时价）"
+            triggered = 0
+        elif abs(basis) > 25:
+            reason = f"|basis|={abs(basis):.1f}% 异常，疑似标的映射错误，跳过"
+            triggered = 0
+        elif session == "closed":
+            reason = f"休市时段不做基差（|basis|={abs(basis):.2f}% 仅代表开盘跳空预期）"
+            triggered = 0
+        raw_json = json.dumps({"ticker": ticker, "premium": premium, "us": us_raw,
+                               "basis_raw": basis_raw, "basis_adjust": adj_info},
+                              ensure_ascii=False)
+        return {
+            "symbol": symbol, "sector": row["sector"],
+            "tp_pct": float(row["tp_pct"]) if row.get("tp_pct") is not None else TP_PCT,
+            "sl_pct": float(row["sl_pct"]) if row.get("sl_pct") is not None else SL_PCT,
+            "perp_last": perp, "us_close": us_close, "basis_pct": basis, "raw_basis": basis_raw,
+            "funding_apr": funding_apr, "quote_volume": volume, "bias": bias,
+            "side": side, "triggered": bool(triggered), "skip_reason": reason,
+            "filters": filters.get(symbol, {}), "raw_json": raw_json, "us": us_raw,
+            "ts": now, "session": session,
+        }
+
     def scan(self) -> dict[str, Any]:
         with self._lock:
             with self._connect() as conn:
                 symbols = [dict(row) for row in conn.execute(
-                    "SELECT symbol,sector,bias,enabled FROM symbols WHERE enabled=1 ORDER BY sector,symbol"
+                    "SELECT symbol,sector,bias,enabled,tp_pct,sl_pct FROM symbols"
+                    " WHERE enabled=1 ORDER BY sector,symbol"
                 )]
             filters = self._contract_filters()
-            out: list[dict[str, Any]] = []
             now = time.time()
-            for row in symbols:
-                symbol = row["symbol"]
-                try:
-                    ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
-                    premium = self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
-                except Exception as exc:  # noqa: BLE001
-                    out.append({"symbol": symbol, "sector": row["sector"], "error": str(exc)[:300]})
-                    continue
-                us_close, us_raw = self._us_quote(symbol)
-                perp = _num(ticker.get("lastPrice")) or _num(premium.get("markPrice"))
-                volume = _num(ticker.get("quoteVolume"), 0.0) or 0.0
-                funding = _num(premium.get("lastFundingRate"), 0.0) or 0.0
-                basis = ((perp / us_close - 1) * 100) if perp and us_close else None
-                basis_raw = basis
-                session_pre = self._us_session()
-                basis, adj_info = self._adjust_basis_for_crypto(symbol, basis, session_pre)
-                funding_apr = funding * 3 * 365 * 100
-                bias = int(row["bias"] or 0)
-                side = "LONG" if bias > 0 else "SHORT" if bias < 0 else (
-                    "LONG" if basis is not None and basis < 0 else "SHORT" if basis is not None else None
-                )
-                session = session_pre
-                age_min = (us_raw or {}).get("age_minutes")
-                stale = bool(session == "rth" and age_min is not None and age_min > 15)
-                threshold = (BASIS_THRESHOLD if symbol in CORE_SYMBOLS else SATELLITE_THRESHOLD)
-                threshold += SESSION_EXTRA_THRESHOLD.get(session, 0.0)
-                # 休市时段正股报价冻结，此时的「基差」只是开盘跳空的预期，不是可交易的价差
-                triggered = int(
-                    basis is not None and abs(basis) >= threshold
-                    and volume >= VOLUME_MIN and session != "closed"
-                )
-                reason = None
-                if basis is None:
-                    reason = "美股报价缺失"
-                elif abs(basis) < threshold:
-                    reason = f"|basis|={abs(basis):.2f}% < {threshold}%（{'核心' if symbol in CORE_SYMBOLS else '卫星'}）"
-                elif volume < VOLUME_MIN:
-                    reason = f"成交额 {volume:.0f} < {VOLUME_MIN:.0f}"
-                elif stale:
-                    reason = f"美股报价过期 {age_min:.0f} 分钟（盘中必须有实时价）"
-                    triggered = 0
-                elif abs(basis) > 25:
-                    reason = f"|basis|={abs(basis):.1f}% 异常，疑似标的映射错误，跳过"
-                    triggered = 0
-                elif session == "closed":
-                    reason = f"休市时段不做基差（|basis|={abs(basis):.2f}% 仅代表开盘跳空预期）"
-                    triggered = 0
-                raw_json = json.dumps({"ticker": ticker, "premium": premium, "us": us_raw,
-                                       "basis_raw": basis_raw, "basis_adjust": adj_info},
-                                      ensure_ascii=False)
-                with self._connect() as conn:
+            session_pre = self._us_session()
+            # 并发扫描：22 个标的串行约 35 秒，并发后压到 5 秒级
+            results: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="scan") as pool:
+                futures = [pool.submit(self._scan_symbol, row, filters, session_pre, now)
+                           for row in symbols]
+                for fut in futures:
+                    try:
+                        results.append(fut.result())
+                    except Exception as exc:  # noqa: BLE001
+                        results.append({"symbol": "?", "error": str(exc)[:200]})
+            out: list[dict[str, Any]] = []
+            with self._connect() as conn:
+                for r in results:
+                    if r.get("error"):
+                        out.append({"symbol": r.get("symbol"), "sector": r.get("sector"),
+                                    "error": r["error"]})
+                        continue
                     conn.execute(
-                        "INSERT INTO snapshots(ts,symbol,perp_last,us_close,basis_pct,funding_apr,quote_volume,session,raw_json)"
-                        " VALUES(?,?,?,?,?,?,?,?,?)",
-                        (now, symbol, perp, us_close, basis, funding_apr, volume, "US", raw_json),
+                        "INSERT INTO snapshots(ts,symbol,perp_last,us_close,basis_pct,funding_apr,"
+                        "quote_volume,session,raw_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (now, r["symbol"], r["perp_last"], r["us_close"], r["basis_pct"],
+                         r["funding_apr"], r["quote_volume"], "US", r["raw_json"]),
                     )
                     cur = conn.execute(
-                        "INSERT INTO signals(ts,symbol,sector,basis_pct,funding_apr,quote_volume,bias,side,triggered,skip_reason)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (now, symbol, row["sector"], basis, funding_apr, volume, bias, side, triggered, reason),
+                        "INSERT INTO signals(ts,symbol,sector,basis_pct,funding_apr,quote_volume,"
+                        "bias,side,triggered,skip_reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (now, r["symbol"], r["sector"], r["basis_pct"], r["funding_apr"],
+                         r["quote_volume"], r["bias"], r["side"], int(r["triggered"]),
+                         r["skip_reason"]),
                     )
-                    signal_id = cur.lastrowid
-                out.append({
-                    "signal_id": signal_id, "symbol": symbol, "sector": row["sector"],
-                    "tp_pct": float(row["tp_pct"]) if row.get("tp_pct") is not None else TP_PCT,
-                    "sl_pct": float(row["sl_pct"]) if row.get("sl_pct") is not None else SL_PCT,
-                    "perp_last": perp, "us_close": us_close, "basis_pct": basis,
-                    "funding_apr": funding_apr, "quote_volume": volume, "bias": bias,
-                    "side": side, "triggered": bool(triggered), "skip_reason": reason,
-                    "filters": filters.get(symbol, {}), "raw_json": raw_json, "us": us_raw,
-                })
+                    r["signal_id"] = cur.lastrowid
+                    r.pop("ts", None)
+                    r.pop("session", None)
+                    r.pop("raw_basis", None)
+                    out.append(r)
+            try:
+                self.shadow_scan()
+            except Exception:  # noqa: BLE001
+                pass
             gap_hits = self._sector_gap_layer(out)
             event_hits = self._event_reversal_layer(out)
             if gap_hits or event_hits:
@@ -502,6 +563,9 @@ class TradingService(ExtraMixin, SyncMixin):
             sl = entry * (1 - sl_pct / 100 if row["side"] == "LONG" else 1 + sl_pct / 100)
             filters = row.get("filters") or {}
             qty = _round_qty(notional / entry, filters.get("step", MIN_QTY)) if entry else 0
+            half = bool(float(row.get("quote_volume") or 0) < VOLUME_MIN)  # 高基差例外：薄盘半仓
+            if half:
+                qty = _round_qty(qty * 0.5, filters.get("step", MIN_QTY))
             rows.append({
                 "sector": row["sector"], "symbol": row["symbol"], "side": row["side"],
                 "side_cn": "多单" if row["side"] == "LONG" else "空单",
@@ -512,7 +576,8 @@ class TradingService(ExtraMixin, SyncMixin):
                 "notional": round(qty * entry, 2), "qty": qty,
                 "basis": round(row["basis_pct"], 2), "vol": round(row["quote_volume"], 2),
                 "funding": round(row["funding_apr"], 2),
-                "signal_id": row["signal_id"],
+                "signal_id": row["signal_id"], "half_size": half,
+                "reason_half": "高基差例外·半仓（成交额不足）+ 基差极端" if half else None,
             })
         return rows
 

@@ -1430,6 +1430,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def trade_diag_structure(symbol: str = Query(...)) -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503()._structure, symbol)
 
+    @app.get("/api/trade/diag/shadow", dependencies=guarded)
+    async def trade_diag_shadow() -> dict[str, Any]:
+        svc = trade_or_503()
+        rows = await asyncio.to_thread(svc.shadow_scan, True)
+        return {"probe": rows}
+
+    @app.get("/api/trade/shadow", dependencies=guarded)
+    async def trade_shadow(limit: int = Query(20)) -> dict[str, Any]:
+        svc = trade_or_503()
+        with svc._connect() as conn:
+            svc._shadow_ddl(conn)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM shadow_reversal ORDER BY id DESC LIMIT ?", (limit,))]
+        return {"count": len(rows), "rows": rows}
+
+    @app.get("/api/trade/diag/timing", dependencies=guarded)
+    async def trade_diag_timing() -> dict[str, Any]:
+        """分段计时，定位单轮决策耗时。"""
+        import time as _t
+        svc = trade_or_503()
+        out: dict[str, Any] = {}
+        for name, fn in (
+            ("account", svc.account),
+            ("scan", svc.scan),
+            ("context_cards", lambda: svc.context_cards(refresh=True)),
+            ("intraday", lambda: svc.intraday_candidates(svc.account())),
+            ("positions", svc.positions),
+            ("algos", svc.open_algo_orders),
+        ):
+            t0 = _t.time()
+            try:
+                await asyncio.to_thread(fn)
+                out[name] = round(_t.time() - t0, 2)
+            except Exception as exc:  # noqa: BLE001
+                out[name] = f"err:{str(exc)[:60]}"
+        return out
+
     @app.get("/api/trade/diag/check", dependencies=guarded)
     async def trade_diag_check(symbol: str = Query(...)) -> dict[str, Any]:
         """只跑开仓前校验，不下单，用于核对盘中链路每一道闸。"""

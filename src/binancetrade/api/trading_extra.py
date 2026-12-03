@@ -786,6 +786,113 @@ class ExtraMixin:
             return {"id": cur.lastrowid, "symbol": symbol.upper(), "kind": kind,
                     "title": title, "ts": float(ts), "impact": impact}
 
+    # -- 崩盘反弹影子模块（只记录、不下单）--------------------------------
+    SHADOW_SYMBOLS = ("BTCUSDT", "ETHUSDT", "COINUSDT", "MSTRUSDT", "HOODUSDT")
+
+    def _shadow_ddl(self, conn) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS shadow_reversal("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, symbol TEXT, price REAL,"
+            " cond_json TEXT, r5 REAL, r15 REAL, r30 REAL, r60 REAL, note TEXT)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_shadow_ts ON shadow_reversal(ts)")
+
+    def shadow_scan(self, probe: bool = False) -> list[dict[str, Any]]:
+        """六条力竭条件全满足才记一条，用于验证「杀跌反弹」是否真有正期望。"""
+        out: list[dict[str, Any]] = []
+        now = time.time()
+        with self._connect() as conn:
+            self._shadow_ddl(conn)
+            recent = {r["symbol"] for r in conn.execute(
+                "SELECT symbol FROM shadow_reversal WHERE ts > ?", (now - 7200,))}
+        for symbol in self.SHADOW_SYMBOLS:
+            if symbol in recent and not probe:
+                continue
+            try:
+                tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
+                drop = float(tk.get("priceChangePercent") or 0)
+                prem = self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
+                f_apr = float(prem.get("lastFundingRate") or 0) * 3 * 365 * 100
+                ks = self._klines(symbol, "5m", 40)
+                closes = [float(k[4]) for k in ks]
+                highs = [float(k[2]) for k in ks]
+                lows = [float(k[3]) for k in ks]
+                vols = [float(k[5]) for k in ks]
+                if len(closes) < 25:
+                    continue
+                rng = highs[-1] - lows[-1]
+                lower_wick = min(closes[-1], highs[-1]) - lows[-1]
+                base = sorted(vols[-21:-1])[len(vols[-21:-1]) // 2] or 1
+                climax = vols[-1] >= 2.5 * base
+                no_new_low = closes[-1] > lows[-2] and closes[-1] > lows[-1]
+                reclaim = closes[-1] > highs[-2] and closes[-1] > self._ema(closes[-20:], 20)
+                try:
+                    taker = self._gw("GET", "/futures/data/takerlongshortRatio",
+                                     {"symbol": symbol, "period": "5m", "limit": 2}, signed=False)
+                    buy_ratio = float(taker[-1].get("buySellRatio") or 0) if taker else 0.0
+                except Exception:  # noqa: BLE001
+                    buy_ratio = 0.0
+                try:
+                    oi = self._gw("GET", "/futures/data/openInterestHist",
+                                  {"symbol": symbol, "period": "1h", "limit": 2}, signed=False)
+                    oi_chg = (float(oi[-1]["sumOpenInterest"]) / float(oi[0]["sumOpenInterest"]) - 1) * 100 if len(oi) >= 2 else 0.0
+                except Exception:  # noqa: BLE001
+                    oi_chg = 0.0
+                cond = {
+                    "drop24_pct": round(drop, 2),
+                    "funding_apr": round(f_apr, 1),
+                    "volume_climax": climax,
+                    "lower_wick_ratio": round(lower_wick / rng, 2) if rng else 0,
+                    "no_new_low": no_new_low,
+                    "reclaim": reclaim,
+                    "taker_buy_ratio": round(buy_ratio, 2),
+                    "oi_1h_change": round(oi_chg, 2),
+                }
+                passed = (drop <= -8 and f_apr <= -30 and climax
+                          and (lower_wick / rng >= 0.5 if rng else False)
+                          and no_new_low and reclaim and buy_ratio >= 1.2 and oi_chg <= -5)
+                if probe:
+                    out.append({"symbol": symbol, "passed": bool(passed), **cond})
+                if passed and not probe:
+                    with self._connect() as conn:
+                        self._shadow_ddl(conn)
+                        conn.execute(
+                            "INSERT INTO shadow_reversal(ts,symbol,price,cond_json) VALUES(?,?,?,?)",
+                            (now, symbol, float(tk.get("lastPrice") or 0), json.dumps(cond, ensure_ascii=False)))
+                    out.append({"symbol": symbol, **cond})
+            except Exception:  # noqa: BLE001
+                continue
+        self._shadow_fill_outcomes()
+        return out
+
+    def _shadow_fill_outcomes(self) -> None:
+        """回填 5/15/30/60 分钟收益，形成可统计的样本。"""
+        now = time.time()
+        with self._connect() as conn:
+            self._shadow_ddl(conn)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id,ts,symbol,price,r5,r15,r30,r60 FROM shadow_reversal"
+                " WHERE ts > ? AND (r5 IS NULL OR r15 IS NULL OR r30 IS NULL OR r60 IS NULL)",
+                (now - 7200,))]
+        for r in rows:
+            try:
+                tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": r["symbol"]}, signed=False)
+                cur = float(tk.get("lastPrice") or 0)
+                if not cur or not r["price"]:
+                    continue
+                ret = (cur / float(r["price"]) - 1) * 100
+                age = (now - float(r["ts"])) / 60
+                sets = []
+                for col, mins in (("r5", 5), ("r15", 15), ("r30", 30), ("r60", 60)):
+                    if r[col] is None and age >= mins:
+                        sets.append((col, round(ret, 3)))
+                if sets:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE shadow_reversal SET " + ",".join(f"{c}=?" for c, _ in sets)
+                            + " WHERE id=?", [v for _, v in sets] + [r["id"]])
+            except Exception:  # noqa: BLE001
+                continue
+
     def _ctx_allows(self, symbol: str, side: str, cards: dict[str, Any]) -> tuple[bool, str]:
         card = (cards or {}).get(symbol) or {}
         if card.get("veto"):
@@ -823,6 +930,19 @@ class ExtraMixin:
             rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM symbols WHERE enabled=1 ORDER BY sector,symbol"
             )]
+        # 并发预取：ticker 与 15m K 线先并行拉一遍，随后的循环直接命中缓存
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            def _pre(sym: str) -> None:
+                try:
+                    self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": sym}, signed=False)
+                    self._klines(sym)
+                except Exception:  # noqa: BLE001
+                    pass
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="intraday") as pool:
+                list(pool.map(_pre, [r["symbol"] for r in rows]))
+        except Exception:  # noqa: BLE001
+            pass
         for row in rows:
             symbol = row["symbol"]
             try:
