@@ -1416,16 +1416,20 @@ class TradingService(ExtraMixin, SyncMixin):
         except Exception:  # noqa: BLE001
             pass
 
-        # 盘口深度与不平衡：太小或单边挂单，成交会明显滑点
+        # 盘口深度与不平衡：用前 5 档合计名义判断，避免单笔挂单把 1 档比例扭曲
         try:
-            book = self._gw("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}, signed=False) or {}
-            bid = float(book.get("bidPrice") or 0)
-            ask = float(book.get("askPrice") or 0)
-            bid_q = float(book.get("bidQty") or 0)
-            ask_q = float(book.get("askQty") or 0)
-            book_notional = bid * bid_q + ask * ask_q
-            imb = (bid_q - ask_q) / (bid_q + ask_q) if (bid_q + ask_q) else 0.0
-            snapshot["checks"]["book"] = {"notional": round(book_notional, 1), "imbalance": round(imb, 3)}
+            depth = self._gw("GET", "/fapi/v1/depth", {"symbol": symbol, "limit": 5}, signed=False) or {}
+            bids = depth.get("bids") or []
+            asks = depth.get("asks") or []
+            bid_notional = sum(float(px) * float(qty) for px, qty in bids[:5])
+            ask_notional = sum(float(px) * float(qty) for px, qty in asks[:5])
+            bid = float(bids[0][0]) if bids else 0.0
+            ask = float(asks[0][0]) if asks else 0.0
+            book_notional = bid_notional + ask_notional
+            total = bid_notional + ask_notional
+            imb = (bid_notional - ask_notional) / total if total else 0.0
+            snapshot["checks"]["book"] = {"notional_5lvl": round(book_notional, 1),
+                                          "imbalance_5lvl": round(imb, 3)}
             if book_notional and book_notional < MIN_BOOK_NOTIONAL:
                 reasons.append(f"盘口太薄（一档合计 {book_notional:.0f} U）")
             if abs(imb) > MAX_BOOK_IMBALANCE:
