@@ -2821,6 +2821,73 @@ class TradingService(ExtraMixin, SyncMixin):
     def kill(self, enable: bool) -> dict[str, Any]:
         return self.set_kill(enable)
 
+    def rebalance_risk(self, symbol: str, target_pct: float | None = None) -> dict[str, Any]:
+        """把已有持仓的名义调整到「按当前风险预算」应得的大小（可增可减）。
+
+        用途：风险预算变更后，让存量仓位与新口径对齐，而不是等它自然了结。
+        """
+        symbol = symbol.upper()
+        pct = float(target_pct if target_pct is not None else RISK_PER_TRADE_PCT)
+        pos = next((q for q in self.positions() if str(q.get("symbol")) == symbol), None)
+        if not pos:
+            raise ValueError(f"{symbol} 无持仓")
+        qty_now = abs(_num(pos.get("positionAmt"), 0.0) or 0.0)
+        entry = _num(pos.get("entryPrice"), 0.0) or 0.0
+        side = str(pos.get("positionSide") or ("LONG" if _num(pos.get("positionAmt"), 0.0) > 0 else "SHORT"))
+        algos = self.open_algo_orders()
+        sl = None
+        for a in algos:
+            if (str(a.get("symbol")) == symbol and str(a.get("positionSide")) == side
+                    and str(a.get("orderType") or a.get("type") or "") == "STOP_MARKET"):
+                sl = _num(a.get("triggerPrice") or a.get("stopPrice"), 0.0) or None
+        if not sl:
+            raise ValueError("找不到止损单，先修复保护再调整仓位")
+        dist = abs(entry - sl)
+        if dist <= 0:
+            raise ValueError("止损距离异常")
+        acct = self.account()
+        equity = _num(acct.get("totalMarginBalance"), 0.0) or 0.0
+        target_qty = _round_qty(equity * pct / 100 / dist, MIN_QTY)
+        delta = round(target_qty - qty_now, 8)
+        step = (self._contract_filters().get(symbol, {}) or {}).get("step", MIN_QTY)
+        if abs(delta) < step:
+            return {"symbol": symbol, "changed": False, "qty": qty_now,
+                    "target_qty": target_qty, "target_pct": pct,
+                    "risk_now": round(qty_now * dist, 3),
+                    "risk_target": round(target_qty * dist, 3)}
+        close_side = ("BUY" if side == "LONG" else "SELL") if delta > 0 else ("SELL" if side == "LONG" else "BUY")
+        params = {
+            "symbol": symbol, "side": close_side, "positionSide": side,
+            "type": "MARKET", "quantity": f"{abs(delta):.4f}".rstrip("0").rstrip("."),
+            "newClientOrderId": f"grb{int(time.time()*1000)}"[:36],
+        }
+        if delta < 0:
+            params["reduceOnly"] = "true"
+        self._audit("order.rebalance.before", {"request": params})
+        resp = self._gw("POST", "/fapi/v1/order", params, signed=True, confirm=True)
+        self._audit("order.rebalance.after", {"request": params, "response": resp})
+        time.sleep(2)
+        after = next((q for q in self.positions() if str(q.get("symbol")) == symbol), None)
+        new_qty = abs(_num((after or {}).get("positionAmt"), 0.0) or 0.0)
+        new_entry = _num((after or {}).get("entryPrice"), 0.0) or entry
+        # 同步账本里的未平仓记录，避免统计口径和新仓位不一致
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE trades SET qty=?, entry_price=?, note=COALESCE(note,'')||'|rebalance'"
+                " WHERE symbol=? AND exit_ts IS NULL", (new_qty, new_entry, symbol))
+            conn.execute(
+                "INSERT INTO decisions(ts,symbol,side,result,reasons,snapshot)"
+                " VALUES(?,?,?,?,?,?)",
+                (time.time(), symbol, side, "rebalance",
+                 f"风险预算调整为 {pct:.1f}%：数量 {qty_now} → {new_qty}",
+                 json.dumps({"qty_before": qty_now, "qty_after": new_qty,
+                             "target_pct": pct, "stop": sl}, ensure_ascii=False)))
+        self.ensure_protection(next(q for q in self.positions() if str(q.get("symbol")) == symbol))
+        return {"symbol": symbol, "changed": True, "delta": delta, "qty": new_qty,
+                "target_qty": target_qty, "target_pct": pct,
+                "risk_now": round(new_qty * abs(new_entry - sl), 3),
+                "risk_pct": round(new_qty * abs(new_entry - sl) / equity * 100, 2)}
+
     def manual_close(self, symbol: str, position_side: str | None = None) -> dict[str, Any]:
         symbol = symbol.upper()
         target = None

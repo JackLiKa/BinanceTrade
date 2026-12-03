@@ -18,7 +18,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import RedirectResponse, JSONResponse
 from fastapi import (
     Depends,
     FastAPI,
@@ -1326,6 +1326,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="必须提供 enable")
         return await asyncio.to_thread(trade_or_503().kill, bool(payload["enable"]))
 
+    @app.post("/api/trade/rebalance", dependencies=guarded)
+    async def trade_rebalance(payload: dict[str, Any]) -> dict[str, Any]:
+        if not payload.get("confirm"):
+            raise HTTPException(status_code=400, detail="必须带 confirm=true")
+        try:
+            return await asyncio.to_thread(
+                trade_or_503().rebalance_risk,
+                str(payload.get("symbol", "")),
+                payload.get("target_pct"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/trade/close", dependencies=guarded)
     async def trade_close(payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -1938,8 +1951,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     web_root = settings.web_dir.resolve()
 
     @app.get("/", include_in_schema=False)
-    async def root_board() -> Response:
-        """根路径直接渲染交易看板（由 gen_dashboard 生成到 web/dist）。"""
+    async def root_board(request: Request) -> Response:
+        """根路径：手机 UA 直接跳手机版，避免 APK WebView 先渲染桌面版再跳转。"""
+        ua = (request.headers.get("user-agent") or "").lower()
+        if any(k in ua for k in ("android", "iphone", "ipad", "mobile")):
+            return RedirectResponse("/m.html", status_code=302,
+                                    headers={"Cache-Control": "no-store"})
         board = settings.web_dir / "dashboard.html"
         if board.is_file():
             return FileResponse(board, headers={"Cache-Control": "no-store"})
