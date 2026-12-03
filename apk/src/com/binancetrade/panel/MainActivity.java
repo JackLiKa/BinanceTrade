@@ -1,6 +1,12 @@
 package com.binancetrade.panel;
 
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.IntentFilter;
+import android.os.Environment;
+
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -312,6 +318,7 @@ public class MainActivity extends Activity {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(webView, false);
 
+        attachDownloadListener();
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -601,5 +608,56 @@ public class MainActivity extends Activity {
 
     private void toast(String message) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    /** WebView 里的 apk 链接：交给系统下载管理器，通知栏会显示百分比进度。 */
+    private void attachDownloadListener() {
+        webView.setDownloadListener(new android.webkit.DownloadListener() {
+            @Override
+            public void onDownloadStart(String url, String userAgent, String contentDisposition,
+                                        String mimeType, long contentLength) {
+                try {
+                    DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                    DownloadManager.Request req = new DownloadManager.Request(android.net.Uri.parse(url));
+                    req.setMimeType("application/vnd.android.package-archive");
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setTitle("BinanceTrade 更新包");
+                    req.setDescription("正在下载，完成后点击安装");
+                    req.setDestinationInExternalFilesDir(MainActivity.this,
+                            Environment.DIRECTORY_DOWNLOADS, "binancetrade.apk");
+                    if (userAgent != null && !userAgent.isEmpty()) {
+                        req.addRequestHeader("User-Agent", userAgent);
+                    }
+                    final long downloadId = dm.enqueue(req);
+
+                    BroadcastReceiver receiver = new BroadcastReceiver() {
+                        @Override
+                        public void onReceive(Context context, android.content.Intent intent) {
+                            long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                            if (id != downloadId) {
+                                return;
+                            }
+                            try {
+                                unregisterReceiver(this);
+                            } catch (IllegalArgumentException ignored) {
+                            }
+                            DownloadManager manager =
+                                    (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+                            android.net.Uri apkUri = manager.getUriForDownloadedFile(downloadId);
+                            if (apkUri == null) {
+                                return;
+                            }
+                            android.content.Intent install = new android.content.Intent(android.content.Intent.ACTION_VIEW);
+                            install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                            install.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(install);
+                        }
+                    };
+                    registerReceiver(receiver, new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE));
+                } catch (Exception ignored) {
+                }
+            }
+        });
     }
 }
