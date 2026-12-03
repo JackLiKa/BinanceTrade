@@ -789,7 +789,10 @@ class ExtraMixin:
     def _ctx_allows(self, symbol: str, side: str, cards: dict[str, Any]) -> tuple[bool, str]:
         card = (cards or {}).get(symbol) or {}
         if card.get("veto"):
-            return False, f"上下文否决（事件：{','.join(card.get('event_flags') or []) or '事件风险'}）"
+            ev = int(card.get("event") or 0)
+            aligned = (ev < 0 and side == "SHORT") or (ev > 0 and side == "LONG")
+            if not aligned:
+                return False, f"上下文否决（事件：{','.join(card.get('event_flags') or []) or '事件风险'}）"
         bias = int(card.get("bias") or 0)
         if bias and ((bias > 0) != (side == "LONG")):
             return False, f"上下文偏好{'多' if bias > 0 else '空'}，与信号方向冲突"

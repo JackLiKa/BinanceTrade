@@ -72,6 +72,12 @@ EVENT_REVERSAL_TP = 1.5
 EVENT_REVERSAL_SL = 1.0
 EVENT_WINDOW_MIN = 45       # 只认最近 45 分钟内的新闻
 VOLUME_MIN = 100_000_000.0
+# —— 极端行情模式：BTC 24h 波动超过该阈值时，暂停加密代理标的开新仓 ——
+EXTREME_BTC_PCT = 8.0
+CRYPTO_PROXY = {"COINUSDT", "MSTRUSDT", "HOODUSDT", "CRCLUSDT"}
+# —— 高基差例外：基差足够极端时允许薄盘半仓介入 ——
+HIGH_BASIS_PCT = 4.0
+HIGH_BASIS_MIN_VOLUME = 50_000_000.0
 TP_PCT = 2.0
 SHORT_CONFIRM_REQUIRED = True    # 空头必须获得确认，否则不开
 # --- 换仓（机会成本）参数 -------------------------------------------------
@@ -80,6 +86,8 @@ ROTATE_WEAK_RATIO = 1.0      # 弱仓「距止盈空间 ÷ 距止损空间」低
 ROTATE_MAX_PROFIT_U = 0.5    # 弱仓浮盈超过此值不平（不砍利润）
 ROTATE_MIN_HOLD_SECONDS = 600  # 持仓不足 10 分钟不换，避免来回交手续费
 ROTATE_COST_MULTIPLE = 3.0   # 收益差至少覆盖 3 倍往返成本
+EXTREME_BTC_MOVE_PCT = 8.0    # BTC 24h 波动超过此值视为极端行情
+EXTREME_BETA_PERIOD = "15m"     # 极端行情下用 15 分钟重估 beta
 SCALEOUT_RATIO = 0.5         # 剩余空间比低于此值考虑分批减仓
 SCALEOUT_MIN_PROFIT_U = 0.3  # 浮盈达到此金额才减仓
 # --- 加密相关标的的币价调整 ---------------------------------------------
@@ -606,6 +614,26 @@ class TradingService(ExtraMixin, SyncMixin):
                                  request=params, response={}, algo_id="", status="ERROR",
                                  error=str(exc), source_signal_id=source)
                 return False
+        # 把实际挂出的止盈/止损触发价同步进未平仓记录，否则归档时会把止损误判成「手动」
+        try:
+            live_algos = self.open_algo_orders()
+            def _trig(kind: str) -> float | None:
+                for a in live_algos:
+                    if (str(a.get("symbol")) == symbol and str(a.get("positionSide")) == side
+                            and str(a.get("type") or a.get("orderType") or "") == kind):
+                        return _num(a.get("triggerPrice"), 0.0) or None
+                return None
+            tp_now, sl_now = _trig("TAKE_PROFIT_MARKET"), _trig("STOP_MARKET")
+            if tp_now or sl_now:
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE trades SET tp_trigger=COALESCE(?,tp_trigger),"
+                        " sl_trigger=COALESCE(?,sl_trigger)"
+                        " WHERE symbol=? AND side=? AND exit_ts IS NULL",
+                        (tp_now, sl_now, symbol, side))
+        except Exception:  # noqa: BLE001
+            pass
+
         # verify both within 10 seconds
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -838,12 +866,7 @@ class TradingService(ExtraMixin, SyncMixin):
             "legs": self.stats_legs(30).get("legs", []),
             "news": self.news_recent(news_limit),
             "equity_curve": curve,
-            "algos": [
-                {"symbol": a.get("symbol"), "kind": a.get("kind"),
-                 "trigger": a.get("trigger_price"), "distance_pct": a.get("distance_pct"),
-                 "status": a.get("status"), "action": a.get("action")}
-                for a in (self.open_algo_orders() or [])
-            ],
+            "algos": self._algo_view(),
             "plan": self._plan_rows(),
             "last_run": self._last_run_info(),
         }
@@ -884,12 +907,14 @@ class TradingService(ExtraMixin, SyncMixin):
             return 0.0
 
     def _crypto_beta(self, symbol: str) -> float:
-        """用 4h 收益率回归估 beta（标的 vs BTC），限幅后返回。"""
+        """回归估 beta（标的 vs BTC）。极端行情下改用 15 分钟粒度，因为相关性结构会变。"""
+        interval = EXTREME_BETA_PERIOD if self._btc_volatility().get("extreme") else "4h"
+        limit = 96 if interval == "15m" else 40
         try:
             ks = self._gw("GET", "/fapi/v1/klines",
-                          {"symbol": symbol, "interval": "4h", "limit": 40}, signed=False) or []
+                          {"symbol": symbol, "interval": interval, "limit": limit}, signed=False) or []
             kb = self._gw("GET", "/fapi/v1/klines",
-                          {"symbol": BTC_SYMBOL, "interval": "4h", "limit": 40}, signed=False) or []
+                          {"symbol": BTC_SYMBOL, "interval": interval, "limit": limit}, signed=False) or []
             n = min(len(ks), len(kb))
             if n < 12:
                 return 1.0
@@ -1288,6 +1313,49 @@ class TradingService(ExtraMixin, SyncMixin):
                 " FROM runs ORDER BY ts DESC LIMIT 1").fetchone()
         return dict(row) if row else {}
 
+    def _btc_volatility(self) -> dict[str, Any]:
+        """BTC 24 小时涨跌幅，用于识别极端行情。"""
+        try:
+            t = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": BTC_SYMBOL}, signed=False) or {}
+            pct = float(t.get("priceChangePercent") or 0)
+            return {"pct": round(pct, 2), "extreme": abs(pct) >= EXTREME_BTC_MOVE_PCT}
+        except Exception:  # noqa: BLE001
+            return {"pct": 0.0, "extreme": False}
+
+    _BTC_CACHE: dict[str, tuple[float, float]] = {"ts": (0.0, 0.0)}
+
+    def _btc_24h_pct(self) -> float:
+        """BTC 24 小时涨跌幅（%，60 秒缓存），用于极端行情模式。"""
+        ts, val = self._BTC_CACHE["ts"]
+        if time.time() - ts < 60:
+            return val
+        try:
+            tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": "BTCUSDT"}, signed=False)
+            val = float(tk.get("priceChangePercent") or 0.0)
+        except Exception:  # noqa: BLE001
+            val = 0.0
+        type(self)._BTC_CACHE["ts"] = (time.time(), val)
+        return val
+
+    def _algo_view(self) -> list[dict[str, Any]]:
+        """把交易所的算法单整理成看板可用字段。"""
+        marks = {str(p.get("symbol")): _num(p.get("markPrice"), 0.0)
+                 for p in self.positions()}
+        out = []
+        for a in (self.open_algo_orders() or []):
+            sym = str(a.get("symbol") or "")
+            typ = str(a.get("orderType") or a.get("type") or "")
+            kind = "止损" if typ == "STOP_MARKET" else ("止盈" if typ == "TAKE_PROFIT_MARKET" else typ)
+            trig = _num(a.get("triggerPrice") or a.get("stopPrice"), 0.0)
+            mark = marks.get(sym) or 0.0
+            out.append({
+                "symbol": sym, "kind": kind, "trigger": trig or None,
+                "distance_pct": round((trig / mark - 1) * 100, 2) if (mark and trig) else None,
+                "status": str(a.get("algoStatus") or a.get("status") or "NEW"),
+                "action": "平" + ("多" if str(a.get("positionSide")) == "LONG" else "空"),
+            })
+        return out
+
     # -- 多周期方向与关键支撑压力位 --------------------------------------
     def _structure(self, symbol: str) -> dict[str, Any]:
         """返回 4h 方向、1h 时机、以及最近支撑/压力位。"""
@@ -1651,6 +1719,16 @@ class TradingService(ExtraMixin, SyncMixin):
         out.sort(key=lambda x: -x["pnl"])
         return {"days": days, "legs": out}
 
+    def _extreme_mode_reason(self, symbol: str) -> str | None:
+        """极端行情模式：BTC 24h 波动 ≥8% 时，暂停加密代理标的新开仓。"""
+        if symbol not in CRYPTO_PROXY:
+            return None
+        pct = self._btc_24h_pct()
+        if abs(pct) >= EXTREME_BTC_PCT:
+            return (f"极端行情模式：BTC 24h {pct:+.1f}%（阈值 ±{EXTREME_BTC_PCT:.0f}%），"
+                    f"{symbol} 属加密代理，暂停开新仓")
+        return None
+
     def _pre_trade_checks(self, candidate: dict[str, Any], account: dict[str, Any]) -> tuple[bool, list[str], dict]:
         """返回 (是否通过, 失败原因, 决策快照)。每一笔都必须独立过一遍。"""
         symbol = str(candidate.get("symbol"))
@@ -1659,6 +1737,23 @@ class TradingService(ExtraMixin, SyncMixin):
         reasons: list[str] = []
         snapshot: dict[str, Any] = {"symbol": symbol, "side": side, "entry": entry,
                                     "ts": time.time(), "checks": {}}
+        # 止损冷却：半小时内刚被止损的标的，不立刻反手再进（避免来回被打）
+        try:
+            with self._connect() as conn:
+                hot = conn.execute(
+                    "SELECT exit_ts FROM trades WHERE symbol=? AND exit_ts IS NOT NULL"
+                    " AND exit_reason='止损' AND exit_ts > ? ORDER BY exit_ts DESC LIMIT 1",
+                    (symbol, time.time() - 1800)).fetchone()
+            if hot:
+                mins = int((time.time() - float(hot["exit_ts"])) / 60)
+                snapshot["checks"]["stop_cooldown"] = f"{mins} 分钟前刚止损"
+                return False, [f"止损冷却：{mins} 分钟前刚在该标的止损，30 分钟内不再开新仓"], snapshot
+        except Exception:  # noqa: BLE001
+            pass
+        extreme = self._extreme_mode_reason(symbol)
+        if extreme:
+            snapshot["checks"]["extreme_mode"] = extreme
+            return False, [extreme], snapshot
 
         equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
         available = _num(account.get("availableBalance"), 0.0) or 0.0
@@ -1817,6 +1912,13 @@ class TradingService(ExtraMixin, SyncMixin):
         except Exception as exc:  # noqa: BLE001
             snapshot["checks"]["structure"] = {"error": str(exc)[:120]}
 
+        # 极端行情闸：BTC 单日大幅波动时，加密代理标的的基差与 beta 都不可靠，只平不开
+        if symbol in CRYPTO_BETA_SYMBOLS:
+            vol = self._btc_volatility()
+            snapshot["checks"]["btc_volatility"] = vol
+            if vol.get("extreme"):
+                reasons.append(f"加密极端行情（BTC 24h {vol['pct']:+.2f}%），加密代理标的暂停开仓")
+
         # 空头方向闸：做空必须有明确理由（套利/利空/板块弱/暴雷/大盘下行）
         if side == "SHORT":
             allowed, hits, gate_snap = self._short_gate(symbol, candidate)
@@ -1857,7 +1959,14 @@ class TradingService(ExtraMixin, SyncMixin):
         card = self.context_cards()["cards"].get(symbol, {})
         snapshot["checks"]["context"] = card
         if card.get("veto"):
-            reasons.append(f"上下文否决（{','.join(card.get('event_flags') or []) or '事件风险'}）")
+            ev = int(card.get("event") or 0)
+            flags = ",".join(card.get("event_flags") or []) or "事件风险"
+            # 方向感知：负向事件只拦逆事件方向（做多），顺事件方向（做空）放行
+            aligned = (ev < 0 and side == "SHORT") or (ev > 0 and side == "LONG")
+            if aligned:
+                snapshot["checks"]["veto_pass"] = f"负向事件但方向一致（{flags}）"
+            else:
+                reasons.append(f"上下文否决（{flags}）")
         bias = int(card.get("bias") or 0)
         if bias and ((bias > 0) != (side == "LONG")):
             reasons.append("方向与上下文偏好冲突")
