@@ -1529,9 +1529,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with svc._connect() as conn:
             svc._news_ddl(conn)
             sql = ("SELECT ts,title,source,symbols,sentiment,importance,channel,url,kind"
-                   " FROM news")
+                   " FROM news WHERE dup_of IS NULL")
             if only_key:
-                sql += " WHERE importance >= 2"
+                sql += " AND importance >= 2"
             sql += " ORDER BY ts DESC LIMIT ?"
             rows = [dict(r) for r in conn.execute(sql, (limit,))]
         return {"count": len(rows), "ts": __import__("time").time(), "rows": rows}

@@ -205,6 +205,14 @@ def fetch_news(limit: int = 40) -> list[dict[str, Any]]:
     return items
 
 
+def news_fingerprint(text: str, n: int = 120) -> str:
+    """新闻指纹：去掉空白、标点与省略号差异，取前 n 个字，用于识别同一事件的重复推送。"""
+    raw = (text or "").lower()
+    drop = set(' \t\r\n，。、；：！？…—·"\'“”‘’()（）[]【】<>《》/-_~|')
+    norm = "".join(ch for ch in raw if ch not in drop)
+    return norm[:n]
+
+
 def score_text(text: str) -> int:
     pos = sum(1 for w in POS_WORDS if w in text)
     neg = sum(1 for w in NEG_WORDS if w in text)
@@ -273,6 +281,14 @@ class ExtraMixin:
             except sqlite3.OperationalError:
                 pass
 
+    def _news_migrate(self, conn) -> None:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(news)")}
+        if "fp" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN fp TEXT")
+        if "dup_of" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN dup_of TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_news_fp ON news(fp)")
+
     def save_news(self, items: list[dict[str, Any]]) -> int:
         if not items:
             return 0
@@ -281,22 +297,47 @@ class ExtraMixin:
             text = (it.get("text") or "").strip()
             if not text:
                 continue
-            nid = __import__("hashlib").sha256(
-                f"{text[:200]}|{int(it.get('ts') or 0) // 3600}".encode()
-            ).hexdigest()[:24]
+            fp = news_fingerprint(text)
+            nid = __import__("hashlib").sha256(f"{fp}|{int(it.get('ts') or 0) // 21600}".encode()).hexdigest()[:24]
             symbols = [s for s, kws in KEYWORDS.items() if any(k.lower() in text.lower() for k in kws)]
             tags = sorted({w for w in (HIGH_WEIGHT + MED_WEIGHT) if w.lower() in text.lower()})[:6]
             rows.append((nid, float(it.get("ts") or time.time()), it.get("channel") or "",
                          text[:1000], ",".join(symbols), score_text(text),
-                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags)))
+                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags), fp))
         with self._connect() as conn:
             self._news_ddl(conn)
+            self._news_migrate(conn)
+            recent = [dict(r) for r in conn.execute(
+                "SELECT id, ts, fp FROM news WHERE ts > ? AND dup_of IS NULL AND fp IS NOT NULL",
+                (time.time() - 21600,))]
             before = conn.total_changes
-            conn.executemany(
-                "INSERT OR IGNORE INTO news(id,ts,channel,title,symbols,sentiment,kind,importance,tags)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
-                [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]) for r in rows],
-            )
+            for r in rows:
+                fp = r[9]
+                dup = None
+                for old in recent:
+                    ofp = old.get("fp") or ""
+                    if not ofp:
+                        continue
+                    if abs(float(old.get("ts") or 0) - r[1]) > 1800:
+                        continue      # 只和半小时内的推送比对，跨时段的同类表述不算重复
+                    # 同一事件常被拆成多段推送：前 36 字相同，或整体相似度 ≥0.82 都算重复
+                    if ofp.startswith(fp[:25]) or fp.startswith(ofp[:25]):
+                        dup = old["id"]
+                        break
+                    try:
+                        from difflib import SequenceMatcher
+                        if SequenceMatcher(None, ofp[:120], fp[:120]).ratio() >= 0.82:
+                            dup = old["id"]
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+                conn.execute(
+                    "INSERT OR IGNORE INTO news(id,ts,channel,title,symbols,sentiment,kind,"
+                    "importance,tags,fp,dup_of) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], fp, dup),
+                )
+                if not dup:
+                    recent.append({"id": r[0], "ts": r[1], "fp": fp})
             inserted = conn.total_changes - before
             conn.execute("DELETE FROM news WHERE ts < ?", (time.time() - NEWS_TTL_DAYS * 86400,))
         return inserted
@@ -707,7 +748,7 @@ class ExtraMixin:
             self._news_ddl(conn)
             return [dict(r) for r in conn.execute(
                 "SELECT id,ts,channel,kind,title,symbols,sentiment,importance,tags"
-                " FROM news ORDER BY ts DESC LIMIT ?", (limit,)
+                " FROM news WHERE dup_of IS NULL ORDER BY ts DESC LIMIT ?", (limit,)
             )]
 
     def news_stats(self) -> dict[str, Any]:
@@ -729,7 +770,15 @@ class ExtraMixin:
         self.save_news(items)
         cards: dict[str, Any] = {}
         for symbol, kws in KEYWORDS.items():
-            hits = [it["text"] for it in items if any(k.lower() in it["text"].lower() for k in kws)]
+            hits_raw = [it["text"] for it in items if any(k.lower() in it["text"].lower() for k in kws)]
+            seen_fp: set[str] = set()
+            hits: list[str] = []
+            for h in hits_raw:
+                f = news_fingerprint(h)
+                if f in seen_fp:
+                    continue        # 同一事件的重复推送只算一次
+                seen_fp.add(f)
+                hits.append(h)
             senti = max(-3, min(3, sum(score_text(h) for h in hits)))
             # 事件标志必须「点名该公司」，否则泛泛的行情综述（含国会/听证等词）会造成误否决
             strict_kws = [k for k in kws if k not in GENERIC_KEYWORDS]
