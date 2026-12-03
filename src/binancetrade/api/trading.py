@@ -838,6 +838,14 @@ class TradingService(ExtraMixin, SyncMixin):
             "legs": self.stats_legs(30).get("legs", []),
             "news": self.news_recent(news_limit),
             "equity_curve": curve,
+            "algos": [
+                {"symbol": a.get("symbol"), "kind": a.get("kind"),
+                 "trigger": a.get("trigger_price"), "distance_pct": a.get("distance_pct"),
+                 "status": a.get("status"), "action": a.get("action")}
+                for a in (self.open_algo_orders() or [])
+            ],
+            "plan": self._plan_rows(),
+            "last_run": self._last_run_info(),
         }
         self._SNAP_CACHE = {"ts": time.time(), "data": payload}
         return payload
@@ -1229,6 +1237,50 @@ class TradingService(ExtraMixin, SyncMixin):
                            f"（基差 {cand_basis:.2f}% vs {held_basis:.2f}%）",
                  json.dumps(detail, ensure_ascii=False)))
         return detail
+
+    def _plan_rows(self, limit: int = 6) -> list[dict[str, Any]]:
+        """按最新一次扫描给出可直接下单的计划（不含下单动作）。"""
+        with self._connect() as conn:
+            last_ts = conn.execute("SELECT MAX(ts) FROM signals").fetchone()[0]
+            if not last_ts:
+                return []
+            rows = [dict(r) for r in conn.execute(
+                "SELECT s.symbol, s.sector, s.side, s.basis_pct, s.quote_volume, s.funding_apr,"
+                " s.triggered, s.skip_reason, f.tp_pct, f.sl_pct"
+                " FROM signals s LEFT JOIN symbols f ON f.symbol = s.symbol"
+                " WHERE s.ts = ? AND s.triggered = 1 ORDER BY ABS(COALESCE(s.basis_pct,0)) DESC LIMIT ?",
+                (last_ts, limit))]
+            marks = {r["symbol"]: r["perp_last"] for r in conn.execute(
+                "SELECT symbol, perp_last FROM snapshots WHERE ts = ?", (last_ts,))}
+        account = self.account()
+        equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
+        out = []
+        for r in rows:
+            entry = _num(marks.get(r["symbol"]), 0.0) or 0.0
+            sl_pct = float(r.get("sl_pct") or SL_PCT)
+            tp_pct = float(r.get("tp_pct") or TP_PCT)
+            notional = min(equity * RISK_PER_TRADE_PCT / 100 / (sl_pct / 100), equity * POSITION_MULT)
+            qty = _round_qty(notional / entry, MIN_QTY) if entry else 0.0
+            long_side = r["side"] == "LONG"
+            out.append({
+                "symbol": r["symbol"], "sector": r["sector"], "side": r["side"],
+                "basis_pct": r["basis_pct"], "volume": r["quote_volume"], "funding": r["funding_apr"],
+                "entry": round(entry, 4),
+                "tp": round(entry * (1 + tp_pct / 100 if long_side else 1 - tp_pct / 100), 4),
+                "sl": round(entry * (1 - sl_pct / 100 if long_side else 1 + sl_pct / 100), 4),
+                "qty": qty, "margin": round(qty * entry / LEVERAGE, 2),
+                "risk_u": round(qty * entry * sl_pct / 100, 2),
+                "skip_reason": r.get("skip_reason"),
+                "status": "已拦截" if (r.get("skip_reason") or "").strip() else "可开",
+            })
+        return out
+
+    def _last_run_info(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT ts, scanned, triggered, opened, closed, error, duration_ms"
+                " FROM runs ORDER BY ts DESC LIMIT 1").fetchone()
+        return dict(row) if row else {}
 
     # -- 多周期方向与关键支撑压力位 --------------------------------------
     def _structure(self, symbol: str) -> dict[str, Any]:
