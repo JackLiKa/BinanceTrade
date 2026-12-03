@@ -1349,7 +1349,7 @@ class TradingService(ExtraMixin, SyncMixin):
             rows = conn.execute(
                 "SELECT COALESCE(kind,'unknown') AS kind, COALESCE(pnl_net, pnl, 0) AS pnl,"
                 " COALESCE(slippage_bps, 0) AS slip FROM trades "
-                "WHERE exit_ts IS NOT NULL AND exit_ts > ?", (since,)
+                "WHERE exit_ts IS NOT NULL AND exit_ts > ? AND COALESCE(kind,'') <> 'bug'", (since,)
             ).fetchall()
         agg: dict[str, dict[str, Any]] = {}
         for r in rows:
