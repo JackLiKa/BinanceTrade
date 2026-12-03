@@ -50,6 +50,7 @@ KEYWORDS = {
 
 POS_WORDS = ["超预期", "上调", "中标", "回购", "新高", "获批", "涨价", "订单", "扩容", "增长", "交付", "合作"]
 NEG_WORDS = ["下调", "调查", "诉讼", "亏损", "减持", "延期", "召回", "暴跌", "裁员", "违约", "制裁", "起诉", "搁置", "停产"]
+GENERIC_KEYWORDS = {"GPU", "算力", "芯片", "AI", "半导体"}
 EVENT_WORDS = ["财报", "业绩", "指引", "发布会", "听证", "国会", "反垄断", "出口管制", "禁售", "解禁", "股东大会"]
 
 FUNDAMENTALS: dict[str, dict[str, Any]] = {
@@ -690,7 +691,12 @@ class ExtraMixin:
         for symbol, kws in KEYWORDS.items():
             hits = [it["text"] for it in items if any(k.lower() in it["text"].lower() for k in kws)]
             senti = max(-3, min(3, sum(score_text(h) for h in hits)))
-            event_flags = sorted({w for h in hits for w in EVENT_WORDS if w in h})
+            # 事件标志必须「点名该公司」，否则泛泛的行情综述（含国会/听证等词）会造成误否决
+            strict_kws = [k for k in kws if k not in GENERIC_KEYWORDS]
+            # 只看标题（正文首行）：泛泛的行情综述常在正文提到公司，用正文会造成误否决
+            titles = [h.split("\n")[0][:90] for h in hits]
+            named_hits = [t for t in titles if any(k.lower() in t.lower() for k in strict_kws)]
+            event_flags = sorted({w for t in named_hits for w in EVENT_WORDS if w in t})
             upcoming = self._upcoming_events(symbol)
             if upcoming:
                 event_flags = sorted(set(event_flags) | {e["kind"] for e in upcoming})
@@ -706,6 +712,7 @@ class ExtraMixin:
                 "fundamental": f_score, "event": e_score, "news": n_score, "total": total,
                 "bias": bias, "veto": e_score <= -2, "news_hits": len(hits),
                 "event_flags": event_flags, "headline": hits[0][:90] if hits else "",
+                "event_evidence": [h[:70] for h in named_hits[:2]],
                 "note": base.get("note", ""),
             }
         _CONTEXT_MEMORY["ts"] = now
