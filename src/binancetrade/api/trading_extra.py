@@ -205,6 +205,25 @@ def fetch_news(limit: int = 40) -> list[dict[str, Any]]:
     return items
 
 
+EXTRA_EVENTS = ["做空", "做多", "收购", "并购", "回购", "减持", "增持", "裁员", "罢工",
+                "起诉", "罚款", "破产", "降息", "加息", "禁售", "禁令"]
+
+
+def news_events(text: str) -> set[str]:
+    """从新闻里抽取「事件词」；两条新闻事件词集合不同，即使同标的也不合并，避免吃掉新事件。"""
+    t = (text or "").lower()
+    words = {w for w in list(EVENT_WORDS) + EXTRA_EVENTS if w in t}
+    return words
+
+
+def news_tokens(text: str) -> set[str]:
+    """粗粒度关键词：把规范化后的文本切成二元字组，用于判断两条新闻是否在讲同一件事。"""
+    norm = news_fingerprint(text, 160)
+    if len(norm) < 8:
+        return set()
+    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+
 def news_fingerprint(text: str, n: int = 120) -> str:
     """新闻指纹：去掉空白、标点与省略号差异，取前 n 个字，用于识别同一事件的重复推送。"""
     raw = (text or "").lower()
@@ -308,7 +327,8 @@ class ExtraMixin:
             self._news_ddl(conn)
             self._news_migrate(conn)
             recent = [dict(r) for r in conn.execute(
-                "SELECT id, ts, fp FROM news WHERE ts > ? AND dup_of IS NULL AND fp IS NOT NULL",
+                "SELECT id, ts, fp, symbols, sentiment FROM news"
+                " WHERE ts > ? AND dup_of IS NULL AND fp IS NOT NULL",
                 (time.time() - 21600,))]
             before = conn.total_changes
             for r in rows:
@@ -320,7 +340,15 @@ class ExtraMixin:
                         continue
                     if abs(float(old.get("ts") or 0) - r[1]) > 1800:
                         continue      # 只和半小时内的推送比对，跨时段的同类表述不算重复
-                    # 同一事件常被拆成多段推送：前 36 字相同，或整体相似度 ≥0.82 都算重复
+                    old_senti = int(old.get("sentiment") or 0)
+                    new_senti = int(r[5] or 0)
+                    # 一多一空绝不合并：宁可重复显示，也不让利好被利空吃掉
+                    if (old_senti > 0 and new_senti < 0) or (old_senti < 0 and new_senti > 0):
+                        continue
+                    ev_old, ev_new = news_events(ofp), news_events(fp)
+                    # 事件词不同就不合并：例如「Arm 涨幅收窄」vs「Arm 涨幅收窄 + 被做空」是两条新闻
+                    if ev_old != ev_new:
+                        continue
                     if ofp.startswith(fp[:25]) or fp.startswith(ofp[:25]):
                         dup = old["id"]
                         break
@@ -331,13 +359,17 @@ class ExtraMixin:
                             break
                     except Exception:  # noqa: BLE001
                         pass
-                conn.execute(
-                    "INSERT OR IGNORE INTO news(id,ts,channel,title,symbols,sentiment,kind,"
-                    "importance,tags,fp,dup_of) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], fp, dup),
-                )
+                    # 更激进的事件聚类：同一标的 + 同一半小时 + 关键词重叠 ≥0.28
+                    old_syms = {x for x in str(old.get("symbols") or "").split(",") if x}
+                    new_syms = {x for x in str(r[4] or "").split(",") if x}
+                    if old_syms & new_syms:
+                        a, b = news_tokens(ofp), news_tokens(fp)
+                        if a and b and len(a & b) / len(a | b) >= 0.28:
+                            dup = old["id"]
+                            break
                 if not dup:
-                    recent.append({"id": r[0], "ts": r[1], "fp": fp})
+                    recent.append({"id": r[0], "ts": r[1], "fp": fp, "symbols": r[4],
+                                   "sentiment": r[5]})
             inserted = conn.total_changes - before
             conn.execute("DELETE FROM news WHERE ts < ?", (time.time() - NEWS_TTL_DAYS * 86400,))
         return inserted
@@ -779,7 +811,17 @@ class ExtraMixin:
                     continue        # 同一事件的重复推送只算一次
                 seen_fp.add(f)
                 hits.append(h)
-            senti = max(-3, min(3, sum(score_text(h) for h in hits)))
+            # 同一事件只计一次情绪；若同时出现利多与利空，取「更占优的一侧」而不是正负相抵，
+            # 避免一条强利空被两条弱利多抵消后变成中性（会误放行）
+            per = [score_text(h) for h in hits]
+            pos = sum(x for x in per if x > 0)
+            neg = sum(x for x in per if x < 0)
+            if pos and neg:
+                senti = max(-3, min(3, pos if pos >= abs(neg) else neg))
+                conflict = True
+            else:
+                senti = max(-3, min(3, pos + neg))
+                conflict = False
             # 事件标志必须「点名该公司」，否则泛泛的行情综述（含国会/听证等词）会造成误否决
             strict_kws = [k for k in kws if k not in GENERIC_KEYWORDS]
             # 只看标题（正文首行）：泛泛的行情综述常在正文提到公司，用正文会造成误否决
@@ -801,6 +843,7 @@ class ExtraMixin:
                 "fundamental": f_score, "event": e_score, "news": n_score, "total": total,
                 "bias": bias, "veto": e_score <= -2, "news_hits": len(hits),
                 "event_flags": event_flags, "headline": hits[0][:90] if hits else "",
+                "news_conflict": conflict,
                 "event_evidence": [h[:70] for h in named_hits[:2]],
                 "note": base.get("note", ""),
             }
