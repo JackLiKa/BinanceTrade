@@ -1400,6 +1400,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
+    REVIEW_DIR = "/home/wmac/astrbot/data/trading/reviews"
+
+    def _review_index(limit: int = 30) -> list[dict[str, Any]]:
+        import json as _json
+        import pathlib as _pl
+        d = _pl.Path(REVIEW_DIR)
+        if not d.exists():
+            return []
+        items: list[dict[str, Any]] = []
+        for f in sorted(d.glob("*.md"), reverse=True)[:limit]:
+            meta: dict[str, Any] = {}
+            side = f.with_suffix(".json")
+            if side.exists():
+                try:
+                    meta = _json.loads(side.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    meta = {}
+            items.append({
+                "name": f.name, "size": f.stat().st_size, "mtime": f.stat().st_mtime,
+                "order_no": meta.get("order_no") or f.stem,
+                "window": meta.get("window") or "",
+                "verdict": meta.get("verdict") or "",
+                "issues": meta.get("issues", 0),
+                "net": meta.get("net"), "rounds": meta.get("rounds"),
+            })
+        return items
+
+    @app.get("/api/public/reviews", tags=["public"])
+    async def public_reviews(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+        """公开只读：12 小时复盘工单列表。"""
+        resp = JSONResponse({"reviews": await asyncio.to_thread(_review_index, limit)})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/api/public/reviews/{name}/download", tags=["public"])
+    async def public_review_download(name: str) -> Any:
+        import pathlib as _pl
+        from fastapi.responses import FileResponse
+        safe = _pl.Path(name).name
+        path = _pl.Path(REVIEW_DIR) / safe
+        if not path.exists():
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return FileResponse(path, media_type="text/markdown", filename=safe)
+
+    @app.get("/api/public/reviews/{name}", tags=["public"])
+    async def public_review_detail(name: str) -> Any:
+        """公开只读：单张工单的 Markdown 原文。"""
+        import pathlib as _pl
+        safe = _pl.Path(name).name
+        if not safe.endswith(".md"):
+            return JSONResponse({"error": "bad name"}, status_code=400)
+        path = _pl.Path(REVIEW_DIR) / safe
+        if not path.exists():
+            return JSONResponse({"error": "not found"}, status_code=404)
+        resp = JSONResponse({"name": safe, "markdown": path.read_text(encoding="utf-8")})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.get("/api/trade/stats/legs", dependencies=guarded)
     async def trade_stats_legs(days: int = Query(30, ge=1, le=365)) -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503().stats_legs, days)
