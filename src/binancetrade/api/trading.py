@@ -938,6 +938,23 @@ class TradingService(ExtraMixin, SyncMixin):
             "algos": self._algo_view(),
             "plan": self._plan_rows(),
             "last_run": self._last_run_info(),
+            # 规则随接口下发，页面不再写死数字（改配置页面自动跟着变）
+            "rules": {
+                "max_positions": MAX_POSITIONS,
+                "max_satellite": MAX_SATELLITE_POSITIONS,
+                "max_per_sector": 2,
+                "risk_per_trade_pct": RISK_PER_TRADE_PCT,
+                "position_mult": POSITION_MULT,
+                "basis_core": BASIS_THRESHOLD,
+                "basis_satellite": SATELLITE_THRESHOLD,
+                "volume_min": VOLUME_MIN,
+                "thin_symbols": sorted(THIN_SYMBOLS),
+                "thin_volume_min": THIN_VOLUME_MIN,
+                "thin_spread_max": THIN_SPREAD_MAX,
+                "extreme_btc_pct": EXTREME_BTC_PCT,
+                "tp_pct": TP_PCT,
+                "sl_pct": SL_PCT,
+            },
         }
         self._SNAP_CACHE = {"ts": time.time(), "data": payload}
         return payload
