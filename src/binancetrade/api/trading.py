@@ -1126,6 +1126,9 @@ class TradingService(ExtraMixin, SyncMixin):
             if half <= 0:
                 continue
             try:
+                with self._connect() as conn:
+                    conn.execute("UPDATE trades SET note='scale_out' WHERE symbol=? AND side=?"
+                                 " AND exit_ts IS NULL", (q["symbol"], q["side"]))
                 self._close_position(q["symbol"], q["side"], half)
                 self._audit("scale_out", {"symbol": q["symbol"], "qty": half, "ratio": q["ratio"]})
                 with self._connect() as conn:
@@ -1215,6 +1218,9 @@ class TradingService(ExtraMixin, SyncMixin):
             self._record_skip(None, f"换仓中止：{weakest['symbol']} 数量为 0", cand.get("symbol"))
             return None
         try:
+            with self._connect() as conn:
+                conn.execute("UPDATE trades SET note='rotate' WHERE symbol=? AND side=?"
+                             " AND exit_ts IS NULL", (weakest["symbol"], weakest["side"]))
             self._close_position(weakest["symbol"], weakest["side"], qty_now)
         except Exception as exc:  # noqa: BLE001
             self._audit("rotate.close_failed", {"symbol": weakest["symbol"], "error": str(exc)[:120]})
@@ -2304,7 +2310,12 @@ class TradingService(ExtraMixin, SyncMixin):
             margin = float(row.get("margin") or 0.0)
             tp = _num(row.get("tp_trigger"), None)
             sl = _num(row.get("sl_trigger"), None)
-            if row.get("side") == "LONG":
+            note = str(row.get("note") or "")
+            if note == "rotate":
+                reason = "换仓平仓"
+            elif note == "scale_out":
+                reason = "分批减仓"
+            elif row.get("side") == "LONG":
                 reason = "止盈" if tp and exit_price >= tp else "止损" if sl and exit_price <= sl else "手动"
             else:
                 reason = "止盈" if tp and exit_price <= tp else "止损" if sl and exit_price >= sl else "手动"
