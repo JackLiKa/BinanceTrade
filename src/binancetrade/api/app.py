@@ -18,6 +18,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from fastapi.responses import JSONResponse
 from fastapi import (
     Depends,
     FastAPI,
@@ -1354,9 +1355,141 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="必须 confirm=true")
         execute = bool(payload.get("execute", True))
         try:
-            return await asyncio.to_thread(trade_or_503().run_once, execute=execute)
+            return await asyncio.to_thread(
+                trade_or_503().run_once, execute=execute, mode=str(payload.get("mode") or "auto")
+            )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=503, detail=f"交易运行失败: {exc}") from exc
+
+    @app.get("/api/trade/context", dependencies=guarded)
+    async def trade_context() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().context_view)
+
+    @app.get("/api/trade/snapshot", dependencies=guarded)
+    async def trade_snapshot() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().dashboard_snapshot)
+
+    @app.get("/api/public/snapshot", tags=["public"])
+    async def public_snapshot() -> dict[str, Any]:
+        """只读公开快照：内容与看板一致，免令牌，便于外部页面实时拉取。"""
+        resp = JSONResponse(await asyncio.to_thread(trade_or_503().dashboard_snapshot))
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/api/trade/stats/legs", dependencies=guarded)
+    async def trade_stats_legs(days: int = Query(30, ge=1, le=365)) -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().stats_legs, days)
+
+    @app.post("/api/trade/stats/shadow/run", dependencies=guarded)
+    async def trade_shadow_run() -> dict[str, Any]:
+        written = await asyncio.to_thread(trade_or_503().record_signal_outcomes, 80)
+        return {"written": written}
+
+    @app.post("/api/trade/admin/prune", dependencies=guarded)
+    async def trade_admin_prune() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().prune_data)
+
+    @app.get("/api/trade/diag/symbol-map", dependencies=guarded)
+    async def trade_diag_symbol_map(run: bool = Query(False)) -> dict[str, Any]:
+        svc = trade_or_503()
+        if run:
+            return await asyncio.to_thread(svc.validate_symbols)
+        with svc._connect() as conn:
+            try:
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM symbol_checks ORDER BY ABS(deviation_pct) DESC")]
+            except Exception:  # noqa: BLE001
+                rows = []
+        return {"rows": rows}
+
+    @app.get("/api/trade/diag/structure", dependencies=guarded)
+    async def trade_diag_structure(symbol: str = Query(...)) -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503()._structure, symbol)
+
+    @app.get("/api/trade/diag/short-gate", dependencies=guarded)
+    async def trade_diag_short_gate(symbol: str = Query(...)) -> dict[str, Any]:
+        svc = trade_or_503()
+        row = {}
+        with svc._connect() as conn:
+            r = conn.execute(
+                "SELECT basis_pct, funding_apr FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 1",
+                (symbol,)).fetchone()
+            if r:
+                row = {"basis": r["basis_pct"], "funding": r["funding_apr"]}
+        allowed, hits, snap = await asyncio.to_thread(svc._short_gate, symbol, row)
+        return {"symbol": symbol, "allowed": allowed, "hits": hits, "detail": snap}
+
+    @app.get("/api/trade/stats/edge", dependencies=guarded)
+    async def trade_stats_edge(days: int = Query(14, ge=1, le=90)) -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().signal_edge, days)
+
+    @app.get("/api/trade/candidates", dependencies=guarded)
+    async def trade_candidates(status: str = Query("proposed"),
+                               limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().candidates_view, status, limit)
+
+    @app.get("/api/trade/candidates/scan", dependencies=guarded)
+    async def trade_candidates_scan() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().scan_candidates)
+
+    @app.post("/api/trade/candidates/adopt", dependencies=guarded)
+    async def trade_candidates_adopt(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                trade_or_503().adopt_candidate,
+                str(payload.get("symbol", "")),
+                str(payload.get("sector") or "自选"),
+                payload.get("bias"),
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/trade/candidates/reject", dependencies=guarded)
+    async def trade_candidates_reject(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().reject_candidate, str(payload.get("symbol", "")))
+
+    @app.get("/api/trade/earnings", dependencies=guarded)
+    async def trade_earnings(limit: int = Query(30, ge=1, le=200)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().earnings_view, limit)
+
+    @app.get("/api/trade/earnings/sync", dependencies=guarded)
+    async def trade_earnings_sync(days: int = Query(21, ge=1, le=60),
+                                  source: str = Query("auto")) -> dict[str, Any]:
+        svc = trade_or_503()
+        if source == "av":
+            return await asyncio.to_thread(svc._sync_earnings_av)
+        return await asyncio.to_thread(svc.sync_earnings, days)
+
+    @app.get("/api/trade/news/recent", dependencies=guarded)
+    async def trade_news_recent(limit: int = Query(30, ge=1, le=200)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().news_recent, limit)
+
+    @app.get("/api/trade/news/sync", dependencies=guarded)
+    async def trade_news_sync() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().news_sync)
+
+    @app.get("/api/trade/events", dependencies=guarded)
+    async def trade_events(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().events_view, limit)
+
+    @app.post("/api/trade/events", dependencies=guarded)
+    async def trade_add_event(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                trade_or_503().add_event,
+                str(payload.get("symbol", "ALL")),
+                str(payload.get("kind", "事件")),
+                str(payload.get("title", "")),
+                float(payload.get("ts") or time.time()),
+                str(payload.get("impact", "mid")),
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/trade/news", dependencies=guarded)
+    async def trade_news() -> dict[str, Any]:
+        return await asyncio.to_thread(trade_or_503().news_stats)
 
     @app.get("/api/trade/symbols", dependencies=guarded)
     async def trade_symbols() -> list[dict[str, Any]]:
@@ -1372,6 +1505,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 enabled=payload.get("enabled"),
                 sector=payload.get("sector"),
                 note=payload.get("note"),
+                tp_pct=payload.get("tp_pct"),
+                sl_pct=payload.get("sl_pct"),
+                fund_score=payload.get("fund_score"),
+                event_soon=payload.get("event_soon"),
+                earnings_date=payload.get("earnings_date"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1628,6 +1766,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- SPA --------------------------------------------------------------
 
     web_root = settings.web_dir.resolve()
+
+    @app.get("/", include_in_schema=False)
+    async def root_board() -> Response:
+        """根路径直接渲染交易看板（由 gen_dashboard 生成到 web/dist）。"""
+        board = settings.web_dir / "dashboard.html"
+        if board.is_file():
+            return FileResponse(board, headers={"Cache-Control": "no-store"})
+        index = settings.web_dir / "index.html"
+        if index.is_file():
+            return FileResponse(index, headers={"Cache-Control": "no-cache"})
+        return JSONResponse({"detail": "看板尚未生成"}, status_code=503)
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str) -> Response:

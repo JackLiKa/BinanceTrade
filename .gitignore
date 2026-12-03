@@ -19,3 +19,10 @@ apk/.idea/
 .env
 apk/.env
 apk/build/gen/
+# backups
+.env.bak*
+*.bak.*
+*.log
+
+# build artifacts
+build/

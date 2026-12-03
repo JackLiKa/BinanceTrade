@@ -12,13 +12,16 @@ import math
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+import urllib.request
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from .binance_node import BinanceNodeClient, BinanceNodeError
+from .trading_extra import ExtraMixin, session_mode
+from .trading_sync import SyncMixin
 
 SECTOR_DEFAULT: dict[str, tuple[list[str], int]] = {
     "算力租赁": (["CRWVUSDT"], -1),
@@ -38,15 +41,72 @@ POSITION_MULT = 5
 MAX_POSITIONS = 2
 MIN_QTY = 0.01
 MIN_NOTIONAL = 5.0
-BASIS_THRESHOLD = 1.5
-VOLUME_MIN = 60_000_000.0
+BASIS_THRESHOLD = 2.0          # 核心标的门槛
+SATELLITE_THRESHOLD = 2.5      # 卫星标的门槛
+CORE_SYMBOLS = {
+    "NVDAUSDT", "MUUSDT", "AMDUSDT", "TSMUSDT", "ETNUSDT", "VRTUSDT",
+}
+MAX_SATELLITE_POSITIONS = 1
+SECTOR_GAP_MIN = 1.2        # 板块内相对偏离门槛（百分点）
+SECTOR_GAP_MOMENTUM_MIN = 2.0   # 动量腿要求的基差差
+SECTOR_GAP_REL_MIN = 3.0        # 动量腿要求的 20 日相对强度
+# 只有「同质可比」的标的之间，价差才可能是错价；不同质的折价是结构性折价
+# 时段差异：盘中价差靠套利压得很紧，盘外（暗盘）报价更松、噪声更大
+MAX_SPREAD_PCT = 0.15      # 买卖价差超过 0.15% 直接不做（点差成本吃掉边际）
+SESSION_EXTRA_THRESHOLD = {"rth": 0.0, "pre": 0.6, "post": 0.6, "closed": 1.0}
+RV_PAIRS = [
+    ("MUUSDT", "WDCUSDT"), ("WDCUSDT", "STXUSDT"), ("MUUSDT", "SNDKUSDT"),
+    ("NVDAUSDT", "AMDUSDT"), ("AMDUSDT", "TSMUSDT"),
+    ("ETNUSDT", "VRTUSDT"), ("GEVUSDT", "VRTUSDT"),
+    ("COINUSDT", "HOODUSDT"), ("ORCLUSDT", "PLTRUSDT"),
+]
+STRUCTURAL_LAG_PCT = 8.0    # 20 日相对落后超过这个幅度，视为结构性落后，不做补涨
+SECTOR_GAP_ABS_MIN = 1.5    # 同时要求绝对基差至少这么大
+EVENT_REVERSAL_MOVE = 1.2   # 5 分钟异动幅度（%）：超过即视为过度反应，可做反转
+EVENT_MOMENTUM_MAX_MOVE = 0.8   # 顺势腿要求「还没跑完」：5 分钟移动小于这个值才进
+EVENT_OVERREACT_MOVE = 2.0      # 反转腿要求「已经砸过头」：5 分钟移动超过这个值
+MIN_BASIS_FUNDING_RATIO = 3.0   # 基差至少是单期(8h)资金费的 3 倍
+MIN_BOOK_NOTIONAL = 5000.0      # 一档买卖合计名义低于 5000 U 视为太薄
+MAX_BOOK_IMBALANCE = 0.85       # 买卖盘不平衡超过 0.85 视为单边挂单陷阱
+EVENT_REVERSAL_TP = 1.5
+EVENT_REVERSAL_SL = 1.0
+EVENT_WINDOW_MIN = 45       # 只认最近 45 分钟内的新闻
+VOLUME_MIN = 100_000_000.0
 TP_PCT = 2.0
+SHORT_CONFIRM_REQUIRED = True    # 空头必须获得确认，否则不开
+# --- 加密相关标的的币价调整 ---------------------------------------------
+CRYPTO_BETA_SYMBOLS = {"MSTRUSDT", "COINUSDT", "HOODUSDT"}
+BTC_SYMBOL = "BTCUSDT"
+BTC_MIN_MOVE_PCT = 1.0     # BTC 自美股上次收盘以来移动不足 1% 视为噪声，不调整
+BTC_ADJ_MIN_PCT = 0.5      # 调整量小于 0.5% 不改动，避免抖动
+BETA_MIN, BETA_MAX = 0.5, 2.5
+# --- 多周期与关键位 -----------------------------------------------------
+HTF_DIRECTION_EMA = 20       # 4h EMA20 定方向
+MTF_TIMING = (9, 21)         # 1h EMA9/21 定时机
+MIN_ROOM_PCT = 0.8           # 到反向关键位至少留 0.8% 空间（否则风险回报不够）
+LEVEL_PROXIMITY_PCT = 0.25   # 距关键位 0.25% 内视为贴近
+SL_BUFFER_PCT = 0.15         # 止损放在关键位外侧的缓冲
+TP_BUFFER_PCT = 0.10         # 止盈放在关键位内侧的缓冲
+SHORT_BLOWUP_WORDS = ["下调", "亏损", "诉讼", "制裁", "违约", "召回", "停产", "调查",
+                      "退市", "减值", "暴雷", "下调评级", "指引下修"]
+# --- 风险预算与成本模型 -------------------------------------------------
+RISK_PER_TRADE_PCT = 1.0     # 每笔最大亏损 = 权益的 1%
+ATR_SL_MULT = 1.2            # 止损 = 1.2 × 15m ATR
+ATR_TP_MULT = 1.8            # 止盈 = 1.8 × 15m ATR
+SL_MIN_PCT, SL_MAX_PCT = 0.8, 3.0
+TP_MIN_PCT, TP_MAX_PCT = 1.2, 6.0
+FEE_TAKER = 0.0005           # 0.05% 单边（保守按 taker 计）
+SIGNAL_HORIZONS = (5, 15, 30, 60)   # 信号影子收益观察窗口（分钟）
 SL_PCT = 1.5
+RISK_REASON = "单日亏损超过权益20%：只平不开"
 US_QUOTE_URL = "https://qt.gtimg.cn/q=us{code}"
 DDL = """
 CREATE TABLE IF NOT EXISTS symbols (
   symbol TEXT PRIMARY KEY, sector TEXT NOT NULL, bias INTEGER NOT NULL DEFAULT 0,
-  enabled INTEGER NOT NULL DEFAULT 1, note TEXT
+  enabled INTEGER NOT NULL DEFAULT 1, note TEXT,
+  tp_pct REAL NOT NULL DEFAULT 2.0, sl_pct REAL NOT NULL DEFAULT 1.5,
+  fund_score INTEGER NOT NULL DEFAULT 0, event_soon INTEGER NOT NULL DEFAULT 0,
+  earnings_date TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, symbol TEXT NOT NULL,
@@ -79,6 +139,10 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS equity_curve (
   ts REAL PRIMARY KEY, wallet REAL, margin REAL, available REAL, upnl REAL
 );
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY, ts REAL, symbol TEXT, side TEXT,
+  result TEXT, reasons TEXT, snapshot TEXT
+);
 """
 
 
@@ -100,7 +164,7 @@ def _iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts or time.time(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class TradingService:
+class TradingService(ExtraMixin, SyncMixin):
     def __init__(self, node: BinanceNodeClient, var_dir: Path) -> None:
         self.node = node
         self.var_dir = Path(var_dir)
@@ -110,6 +174,7 @@ class TradingService:
         self.audit_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._reconcile_thread: threading.Thread | None = None
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
         self._paused = False
@@ -120,6 +185,15 @@ class TradingService:
         self._control_reason: str | None = None
         self._last_skips: list[dict[str, Any]] = []
         self._init_db()
+        self._seed_fundamentals()
+        try:
+            self.start_news_sync()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.start_sync()
+        except Exception:
+            pass
         self._seed_symbols()
         self._load_control()
 
@@ -137,6 +211,11 @@ class TradingService:
                 "ALTER TABLE trades ADD COLUMN source_signal_id INTEGER",
                 "ALTER TABLE trades ADD COLUMN source TEXT",
                 "ALTER TABLE runs ADD COLUMN skipped_json TEXT",
+                "ALTER TABLE symbols ADD COLUMN tp_pct REAL NOT NULL DEFAULT 2.0",
+                "ALTER TABLE symbols ADD COLUMN sl_pct REAL NOT NULL DEFAULT 1.5",
+                "ALTER TABLE symbols ADD COLUMN fund_score INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE symbols ADD COLUMN event_soon INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE symbols ADD COLUMN earnings_date TEXT",
             ):
                 try:
                     conn.execute(statement)
@@ -155,6 +234,7 @@ class TradingService:
             self._kill = bool(data.get("kill", False))
             self._paused = bool(data.get("paused", False))
             self._control_reason = data.get("reason")
+            self._risk_day = data.get("risk_day")
         except Exception:
             return
 
@@ -162,6 +242,7 @@ class TradingService:
         self._control_path.write_text(json.dumps({
             "kill": self._kill, "paused": self._paused,
             "reason": self._control_reason, "ts": time.time(),
+            "risk_day": getattr(self, "_risk_day", None),
         }, ensure_ascii=False), encoding="utf-8")
 
     def set_kill(self, enable: bool) -> dict[str, Any]:
@@ -174,6 +255,28 @@ class TradingService:
             self._save_control()
             self._audit("control.kill", {"enable": enable, "reason": self._control_reason})
             return {"kill": self._kill, "paused": self._paused, "reason": self._control_reason}
+
+    def _seed_fundamentals(self) -> None:
+        """把代码里的基本面常量一次性写回 symbols 表（只在整表都是默认值时执行）。"""
+        try:
+            from .trading_extra import FUNDAMENTALS
+
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM symbols WHERE fund_score<>0 OR event_soon<>0"
+                ).fetchone()
+                if row and int(row["n"] or 0) > 0:
+                    return
+                for symbol, cfg in FUNDAMENTALS.items():
+                    conn.execute(
+                        "UPDATE symbols SET fund_score=?, event_soon=?, "
+                        "note=CASE WHEN note IS NULL OR note='' THEN ? ELSE note END "
+                        "WHERE symbol=?",
+                        (int(cfg.get("score", 0)), 1 if cfg.get("event_soon") else 0,
+                         str(cfg.get("note", ""))[:300], symbol),
+                    )
+        except Exception:  # noqa: BLE001
+            return
 
     def _seed_symbols(self) -> None:
         with self._connect() as conn:
@@ -219,7 +322,21 @@ class TradingService:
             fields = raw.split("~")
             close = _num(fields[3]) if len(fields) > 3 else None
             prev = _num(fields[4]) if len(fields) > 4 else None
-            return close, {"raw": raw, "prev_close": prev, "pe": _num(fields[39]) if len(fields) > 39 else None}
+            quote_ts = None
+            age_min = None
+            if len(fields) > 29 and fields[29]:
+                try:
+                    qt = datetime.strptime(fields[29].strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                    # gtimg 给的是美东时间，这里按美东→UTC 粗换算（3–10 月 EDT=UTC-4，其余 EST=UTC-5）
+                    offset = 4 if 3 <= qt.month <= 10 else 5
+                    quote_ts = qt.replace(tzinfo=None).timestamp() + offset * 3600
+                    age_min = round((time.time() - quote_ts) / 60, 1)
+                except Exception:  # noqa: BLE001
+                    quote_ts = None
+            return close, {"raw": raw, "prev_close": prev,
+                           "pe": _num(fields[39]) if len(fields) > 39 else None,
+                           "quote_time": fields[29] if len(fields) > 29 else None,
+                           "age_minutes": age_min}
         except Exception as exc:  # noqa: BLE001
             return None, {"error": str(exc)[:300]}
 
@@ -263,20 +380,43 @@ class TradingService:
                 volume = _num(ticker.get("quoteVolume"), 0.0) or 0.0
                 funding = _num(premium.get("lastFundingRate"), 0.0) or 0.0
                 basis = ((perp / us_close - 1) * 100) if perp and us_close else None
+                basis_raw = basis
+                session_pre = self._us_session()
+                basis, adj_info = self._adjust_basis_for_crypto(symbol, basis, session_pre)
                 funding_apr = funding * 3 * 365 * 100
                 bias = int(row["bias"] or 0)
                 side = "LONG" if bias > 0 else "SHORT" if bias < 0 else (
                     "LONG" if basis is not None and basis < 0 else "SHORT" if basis is not None else None
                 )
-                triggered = int(basis is not None and abs(basis) >= BASIS_THRESHOLD and volume >= VOLUME_MIN)
+                session = session_pre
+                age_min = (us_raw or {}).get("age_minutes")
+                stale = bool(session == "rth" and age_min is not None and age_min > 15)
+                threshold = (BASIS_THRESHOLD if symbol in CORE_SYMBOLS else SATELLITE_THRESHOLD)
+                threshold += SESSION_EXTRA_THRESHOLD.get(session, 0.0)
+                # 休市时段正股报价冻结，此时的「基差」只是开盘跳空的预期，不是可交易的价差
+                triggered = int(
+                    basis is not None and abs(basis) >= threshold
+                    and volume >= VOLUME_MIN and session != "closed"
+                )
                 reason = None
                 if basis is None:
                     reason = "美股报价缺失"
-                elif abs(basis) < BASIS_THRESHOLD:
-                    reason = f"|basis|={abs(basis):.2f}% < {BASIS_THRESHOLD}%"
+                elif abs(basis) < threshold:
+                    reason = f"|basis|={abs(basis):.2f}% < {threshold}%（{'核心' if symbol in CORE_SYMBOLS else '卫星'}）"
                 elif volume < VOLUME_MIN:
                     reason = f"成交额 {volume:.0f} < {VOLUME_MIN:.0f}"
-                raw_json = json.dumps({"ticker": ticker, "premium": premium, "us": us_raw}, ensure_ascii=False)
+                elif stale:
+                    reason = f"美股报价过期 {age_min:.0f} 分钟（盘中必须有实时价）"
+                    triggered = 0
+                elif abs(basis) > 25:
+                    reason = f"|basis|={abs(basis):.1f}% 异常，疑似标的映射错误，跳过"
+                    triggered = 0
+                elif session == "closed":
+                    reason = f"休市时段不做基差（|basis|={abs(basis):.2f}% 仅代表开盘跳空预期）"
+                    triggered = 0
+                raw_json = json.dumps({"ticker": ticker, "premium": premium, "us": us_raw,
+                                       "basis_raw": basis_raw, "basis_adjust": adj_info},
+                                      ensure_ascii=False)
                 with self._connect() as conn:
                     conn.execute(
                         "INSERT INTO snapshots(ts,symbol,perp_last,us_close,basis_pct,funding_apr,quote_volume,session,raw_json)"
@@ -291,12 +431,27 @@ class TradingService:
                     signal_id = cur.lastrowid
                 out.append({
                     "signal_id": signal_id, "symbol": symbol, "sector": row["sector"],
+                    "tp_pct": float(row["tp_pct"]) if row.get("tp_pct") is not None else TP_PCT,
+                    "sl_pct": float(row["sl_pct"]) if row.get("sl_pct") is not None else SL_PCT,
                     "perp_last": perp, "us_close": us_close, "basis_pct": basis,
                     "funding_apr": funding_apr, "quote_volume": volume, "bias": bias,
                     "side": side, "triggered": bool(triggered), "skip_reason": reason,
                     "filters": filters.get(symbol, {}), "raw_json": raw_json, "us": us_raw,
                 })
-            return {"ts": now, "scanned": len(out), "triggered": sum(1 for x in out if x.get("triggered")), "rows": out}
+            gap_hits = self._sector_gap_layer(out)
+            event_hits = self._event_reversal_layer(out)
+            if gap_hits or event_hits:
+                # 把新增触发的信号回写到 signals 表，保持单一数据源
+                with self._connect() as conn:
+                    for row in out:
+                        if row.get("signal_kind") and row.get("triggered"):
+                            conn.execute(
+                                "UPDATE signals SET triggered=1, side=?, skip_reason=? WHERE id=?",
+                                (row.get("side"), row.get("skip_reason"), row.get("signal_id")),
+                            )
+            return {"ts": now, "scanned": len(out),
+                    "triggered": sum(1 for x in out if x.get("triggered")),
+                    "sector_gap": gap_hits, "event_reversal": event_hits, "rows": out}
 
     # -- account/positions ------------------------------------------------
     def account(self) -> dict[str, Any]:
@@ -318,14 +473,17 @@ class TradingService:
         scan = scan or self.scan()
         account = self.account()
         equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
-        notional = equity * POSITION_MULT
         rows = []
         for row in scan["rows"]:
             if not row.get("triggered") or not row.get("side"):
                 continue
             entry = row["perp_last"]
-            tp = entry * (1 + TP_PCT / 100 if row["side"] == "LONG" else 1 - TP_PCT / 100)
-            sl = entry * (1 - SL_PCT / 100 if row["side"] == "LONG" else 1 + SL_PCT / 100)
+            tp_pct = float(row.get("tp_pct") or TP_PCT)
+            sl_pct = float(row.get("sl_pct") or SL_PCT)
+            risk_budget = equity * RISK_PER_TRADE_PCT / 100
+            notional = min(risk_budget / (sl_pct / 100), equity * POSITION_MULT) if sl_pct else equity * POSITION_MULT
+            tp = entry * (1 + tp_pct / 100 if row["side"] == "LONG" else 1 - tp_pct / 100)
+            sl = entry * (1 - sl_pct / 100 if row["side"] == "LONG" else 1 + sl_pct / 100)
             filters = row.get("filters") or {}
             qty = _round_qty(notional / entry, filters.get("step", MIN_QTY)) if entry else 0
             rows.append({
@@ -399,14 +557,28 @@ class TradingService:
         source = None
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT signal_id FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 1", (symbol,)
+                "SELECT id AS signal_id FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 1", (symbol,)
             ).fetchone()
             source = int(row["signal_id"]) if row else None
-        for typ, pct in (("TAKE_PROFIT_MARKET", TP_PCT), ("STOP_MARKET", SL_PCT)):
+        sym_cfg = {}
+        with self._connect() as conn:
+            cfg_row = conn.execute(
+                "SELECT tp_pct, sl_pct FROM symbols WHERE symbol=?", (symbol,)
+            ).fetchone()
+            if cfg_row:
+                sym_cfg = {"tp": float(cfg_row["tp_pct"] or TP_PCT), "sl": float(cfg_row["sl_pct"] or SL_PCT)}
+        for typ, pct in (
+            ("TAKE_PROFIT_MARKET", sym_cfg.get("tp", TP_PCT)),
+            ("STOP_MARKET", sym_cfg.get("sl", SL_PCT)),
+        ):
             exists = has_tp if typ == "TAKE_PROFIT_MARKET" else has_stop
             if exists or not mark:
                 continue
-            trigger = mark * (1 + pct / 100 if side == "LONG" else 1 - pct / 100)
+            # 方向必须分开算：止盈在盈利侧、止损在亏损侧，两者对多空是相反的
+            if typ == "TAKE_PROFIT_MARKET":
+                trigger = mark * (1 + pct / 100 if side == "LONG" else 1 - pct / 100)
+            else:
+                trigger = mark * (1 - pct / 100 if side == "LONG" else 1 + pct / 100)
             trigger = round(round(trigger / tick) * tick, 8)
             params = {
                 "symbol": symbol, "side": close_side, "positionSide": side,
@@ -439,15 +611,1025 @@ class TradingService:
             time.sleep(1)
         return False
 
-    def _open(self, candidate: dict[str, Any], account: dict[str, Any]) -> bool:
+# -- 交易纪律：开仓前独立思考清单 --------------------------------------
+    # -- 时段与量价确认 ----------------------------------------------
+    @staticmethod
+    def _us_session(now: datetime | None = None) -> str:
+        """返回 rth / pre / post / closed。DST 按「3月第二个周日—11月第一个周日」，
+        并排除美股主要休市日（2026）。"""
+        now = now or datetime.now(timezone.utc)
+        if now.weekday() >= 5:
+            return "closed"
+        # 2026 年美股休市日（UTC 日期）
+        holidays = {
+            "01-01", "01-19", "02-16", "04-03", "05-25",
+            "06-19", "07-03", "09-07", "11-26", "12-25",
+        }
+        if now.strftime("%m-%d") in holidays:
+            return "closed"
+
+        def nth_sunday(year: int, month: int, n: int) -> int:
+            first = datetime(year, month, 1)
+            offset = (6 - first.weekday()) % 7
+            return 1 + offset + (n - 1) * 7
+
+        year = now.year
+        dst_start = datetime(year, 3, nth_sunday(year, 3, 2), tzinfo=timezone.utc)
+        dst_end = datetime(year, 11, nth_sunday(year, 11, 1), tzinfo=timezone.utc)
+        dst = dst_start <= now < dst_end
+        open_h, close_h = (13.5, 20.0) if dst else (14.5, 21.0)
+        hour = now.hour + now.minute / 60
+        if open_h <= hour < close_h:
+            return "rth"
+        if hour < open_h:
+            return "closed" if hour < open_h - 5 else "pre"
+        return "post" if hour < close_h + 4 else "closed"
+
+    def _volume_confirm(self, symbol: str, window: int = 5) -> float:
+        """最近 N 分钟成交额 ÷「同一时段」的历史每分均量，<0.3 视为量能不配合。
+
+        用同时段基准而不是 24h 均值：否则盘中永远偏高、夜盘永远偏低，阈值没有统一含义。
+        """
+        try:
+            ks = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": symbol, "interval": "1m", "limit": window + 1}, signed=False) or []
+            recent = sum(float(k[7] or 0) for k in ks[-window:]) / max(1, len(ks[-window:]))
+            hist = self._gw("GET", "/fapi/v1/klines",
+                            {"symbol": symbol, "interval": "15m", "limit": 672}, signed=False) or []
+            now_session = self._us_session()
+            same = []
+            for k in hist:
+                bar_ts = int(k[0]) / 1000
+                if self._us_session(datetime.fromtimestamp(bar_ts, timezone.utc)) == now_session:
+                    same.append(float(k[7] or 0) / 15)   # 该根 15m 的每分钟均额
+            avg = sum(same) / len(same) if same else 0.0
+            if not avg:
+                return 1.0
+            return round(recent / avg, 2)
+        except Exception:  # noqa: BLE001
+            return 1.0
+
+    # -- 信号影子记录：不看是否成交，只记录信号出现后的走势 ----------------
+    def record_signal_outcomes(self, batch: int = 40) -> int:
+        """给到期（5/15/30/60 分钟）的信号补记影子收益，用于验证阈值。"""
+        now = time.time()
+        written = 0
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS signal_outcomes ("
+                " signal_id INTEGER, horizon INTEGER, symbol TEXT, side TEXT, kind TEXT,"
+                " entry REAL, price REAL, ret_pct REAL, ts REAL,"
+                " PRIMARY KEY(signal_id, horizon));"
+            )
+            due = conn.execute(
+                "SELECT s.id, s.ts, s.symbol, s.side, s.basis_pct,"
+                " CASE WHEN s.skip_reason LIKE 'intraday%' THEN 'intraday'"
+                "      WHEN s.skip_reason LIKE '%动量腿%' THEN 'sector_momentum'"
+                "      WHEN s.skip_reason LIKE '%回归腿%' THEN 'sector_reversion'"
+                "      WHEN s.skip_reason LIKE '%顺势腿%' THEN 'event_momentum'"
+                "      WHEN s.skip_reason LIKE '%反转腿%' THEN 'event_reversal'"
+                "      ELSE 'basis' END AS kind"
+                " FROM signals s WHERE s.ts > ? AND s.ts < ? ORDER BY s.ts DESC LIMIT ?",
+                (now - 3 * 86400, now - 5 * 60, batch),
+            ).fetchall()
+        last_seen: dict[tuple[str, str], float] = {}
+        for sid, ts, symbol, side, basis, kind in due:
+            key = (str(symbol), str(side))
+            prev = last_seen.get(key)
+            # 同一标的同一方向 60 分钟内重复触发的信号只算一次，避免样本虚高
+            if prev is not None and abs(prev - ts) < 3600:
+                continue
+            last_seen[key] = ts
+            for horizon in SIGNAL_HORIZONS:
+                if now - ts < horizon * 60:
+                    continue
+                done = sqlite3.connect("file:/home/ubuntu/binancetrade/var/trading.db?mode=ro", uri=True)
+                try:
+                    has = done.execute("SELECT 1 FROM signal_outcomes WHERE signal_id=? AND horizon=?",
+                                       (sid, horizon)).fetchone()
+                finally:
+                    done.close()
+                if has:
+                    continue
+                # 必须取「信号出现后第 horizon 分钟」那一刻的价格，不能用当前价（会造成前视偏差）
+                try:
+                    target_ms = int((ts + horizon * 60) * 1000)
+                    ks = self._gw("GET", "/fapi/v1/klines",
+                                  {"symbol": symbol, "interval": "1m",
+                                   "startTime": target_ms - 60_000, "endTime": target_ms, "limit": 2},
+                                  signed=False) or []
+                    if not ks:
+                        continue
+                    price = float(ks[-1][4])
+                except Exception:  # noqa: BLE001
+                    continue
+                last_snap = self._connect()
+                with last_snap as conn:
+                    row = conn.execute(
+                        "SELECT perp_last FROM snapshots WHERE symbol=? AND ts<=? ORDER BY ts DESC LIMIT 1",
+                        (symbol, ts)).fetchone()
+                entry = float(row["perp_last"]) if row and row["perp_last"] else 0.0
+                if not entry or not price:
+                    continue
+                ret = (price / entry - 1) * 100 * (1 if side == "LONG" else -1)
+                with self._connect() as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO signal_outcomes(signal_id,horizon,symbol,side,kind,entry,price,ret_pct,ts)"
+                        " VALUES(?,?,?,?,?,?,?,?,?)",
+                        (sid, horizon, symbol, side, kind, entry, price, round(ret, 4), now),
+                    )
+                written += 1
+        return written
+
+    def signal_edge(self, days: int = 14) -> dict[str, Any]:
+        """按腿、按方向、按窗口统计影子收益，判断信号是否有正期望。"""
+        since = time.time() - days * 86400
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS signal_outcomes ("
+                " signal_id INTEGER, horizon INTEGER, symbol TEXT, side TEXT, kind TEXT,"
+                " entry REAL, price REAL, ret_pct REAL, ts REAL,"
+                " PRIMARY KEY(signal_id, horizon));"
+            )
+            rows = conn.execute(
+                "SELECT kind, side, horizon, AVG(ret_pct) AS avg_ret, COUNT(*) AS n,"
+                " SUM(CASE WHEN ret_pct > 0 THEN 1 ELSE 0 END) AS wins"
+                " FROM signal_outcomes WHERE ts > ? GROUP BY kind, side, horizon"
+                " ORDER BY kind, horizon", (since,)
+            ).fetchall()
+        out = []
+        for r in rows:
+            n = int(r["n"] or 0)
+            out.append({
+                "kind": r["kind"], "side": r["side"], "horizon": int(r["horizon"]),
+                "avg_ret_pct": round(float(r["avg_ret"] or 0), 4), "samples": n,
+                "win_rate": round(int(r["wins"] or 0) / n * 100, 1) if n else 0.0,
+            })
+        return {"days": days, "edge": out}
+
+    # -- 聚合快照（供看板/外部实时拉取）--------------------------------
+    _SNAP_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+    SNAPSHOT_TTL = 5.0   # 秒，短缓存避免外部高频轮询打爆币安接口
+
+    def dashboard_snapshot(self, trade_limit: int = 8, signal_limit: int = 12,
+                           news_limit: int = 3) -> dict[str, Any]:
+        cached = self._SNAP_CACHE
+        if cached["data"] is not None and time.time() - cached["ts"] < self.SNAPSHOT_TTL:
+            return cached["data"]
+        ov = self.overview()
+        pos_out = []
+        algos = self.open_algo_orders()
+        for p in self.positions():
+            symbol = str(p.get("symbol"))
+            side = str(p.get("positionSide") or "")
+            amt = abs(_num(p.get("positionAmt"), 0.0) or 0.0)
+            entry = _num(p.get("entryPrice"), 0.0) or 0.0
+            mark = _num(p.get("markPrice"), 0.0) or 0.0
+            upnl = _num(p.get("unRealizedProfit"), 0.0) or 0.0
+            tp = sl = None
+            for a in algos:
+                if str(a.get("symbol")) != symbol or str(a.get("positionSide")) != side:
+                    continue
+                kind = str(a.get("type") or a.get("orderType") or "")
+                trig = _num(a.get("triggerPrice"), 0.0) or 0.0
+                if kind == "TAKE_PROFIT_MARKET":
+                    tp = trig
+                elif kind == "STOP_MARKET":
+                    sl = trig
+            pos_out.append({
+                "symbol": symbol, "side": side, "qty": round(amt, 6),
+                "entry": round(entry, 4), "mark": round(mark, 4),
+                "upnl": round(upnl, 4),
+                "roe_pct": round(upnl / (entry * amt) * 100, 2) if entry and amt else 0.0,
+                "tp": round(tp, 4) if tp else None, "sl": round(sl, 4) if sl else None,
+                "tp_distance_pct": round((tp / mark - 1) * 100, 2) if tp and mark else None,
+                "sl_distance_pct": round((sl / mark - 1) * 100, 2) if sl and mark else None,
+                "protected": bool(tp and sl),
+            })
+        with self._connect() as conn:
+            trades = [dict(r) for r in conn.execute(
+                "SELECT symbol,side,qty,entry_ts,entry_price,exit_ts,exit_price,pnl,pnl_net,"
+                "fees,funding_cost,slippage_bps,exit_reason,holding_minutes,kind "
+                "FROM trades ORDER BY id DESC LIMIT ?", (trade_limit,))]
+            last_ts = conn.execute("SELECT MAX(ts) FROM signals").fetchone()[0]
+            signals = [dict(r) for r in conn.execute(
+                "SELECT symbol,sector,basis_pct,funding_apr,quote_volume,side,triggered,skip_reason "
+                "FROM signals WHERE ts=? ORDER BY ABS(COALESCE(basis_pct,0)) DESC LIMIT ?",
+                (last_ts, signal_limit))] if last_ts else []
+            curve = [dict(r) for r in conn.execute(
+                "SELECT ts, margin FROM equity_curve ORDER BY ts DESC LIMIT 24")][::-1]
+        payload = {
+            "ts": time.time(),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "session": self._us_session(),
+            "overview": ov,
+            "positions": pos_out,
+            "trades": trades,
+            "signals": {"ts": last_ts, "rows": signals},
+            "candidates": self.candidates_view("proposed", 10),
+            "legs": self.stats_legs(30).get("legs", []),
+            "news": self.news_recent(news_limit),
+            "equity_curve": curve,
+        }
+        self._SNAP_CACHE = {"ts": time.time(), "data": payload}
+        return payload
+
+    # -- 加密相关标的的币价调整 ------------------------------------------
+    def _last_us_close_ts(self) -> float:
+        """美股上一次收盘（16:00 ET）的时间戳，用于量 BTC 在该时点之后的涨跌。"""
+        now = datetime.now(timezone.utc)
+        year = now.year
+
+        def nth_sunday(month: int, n: int) -> int:
+            first = datetime(year, month, 1, tzinfo=timezone.utc)
+            offset = (6 - first.weekday()) % 7
+            return 1 + offset + (n - 1) * 7
+
+        dst = datetime(year, 3, nth_sunday(3, 2), tzinfo=timezone.utc) <= now <             datetime(year, 11, nth_sunday(11, 1), tzinfo=timezone.utc)
+        close_hour = 20 if dst else 21          # UTC
+        close = now.replace(hour=close_hour, minute=0, second=0, microsecond=0)
+        while close > now or close.weekday() >= 5:
+            close -= timedelta(days=1)
+            if close.weekday() >= 5:
+                close = close.replace(hour=close_hour)
+        return close.timestamp()
+
+    def _btc_move_since_close(self) -> float:
+        """BTC 自美股上次收盘以来的涨跌幅（%）。"""
+        try:
+            close_ts = self._last_us_close_ts()
+            ks = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": BTC_SYMBOL, "interval": "1h",
+                           "startTime": int(close_ts * 1000), "limit": 200}, signed=False) or []
+            if len(ks) < 2:
+                return 0.0
+            return (float(ks[-1][4]) / float(ks[0][1]) - 1) * 100
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _crypto_beta(self, symbol: str) -> float:
+        """用 4h 收益率回归估 beta（标的 vs BTC），限幅后返回。"""
+        try:
+            ks = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": symbol, "interval": "4h", "limit": 40}, signed=False) or []
+            kb = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": BTC_SYMBOL, "interval": "4h", "limit": 40}, signed=False) or []
+            n = min(len(ks), len(kb))
+            if n < 12:
+                return 1.0
+            rx, ry = [], []
+            for i in range(1, n):
+                rx.append(float(kb[i][4]) / float(kb[i - 1][4]) - 1)
+                ry.append(float(ks[i][4]) / float(ks[i - 1][4]) - 1)
+            mx = sum(rx) / len(rx)
+            my = sum(ry) / len(ry)
+            cov = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+            var = sum((a - mx) ** 2 for a in rx)
+            beta = cov / var if var else 1.0
+            # 拟合优度：R² 太低说明该标的与 BTC 的联动不成立，此时不应调整
+            vy = sum((b - my) ** 2 for b in ry)
+            r2 = (cov * cov) / (var * vy) if var and vy else 0.0
+            self._beta_r2 = float(r2)
+            return max(BETA_MIN, min(BETA_MAX, beta))
+        except Exception:  # noqa: BLE001
+            self._beta_r2 = 0.0
+            return 1.0
+
+    def _adjust_basis_for_crypto(self, symbol: str, basis: float | None,
+                                 session: str) -> tuple[float | None, dict[str, Any]]:
+        """休市时段把基差里的币价成分剔掉。返回 (调整后基差, 说明)。"""
+        info: dict[str, Any] = {"applied": False}
+        if basis is None or symbol not in CRYPTO_BETA_SYMBOLS or session == "rth":
+            return basis, info
+        btc_move = self._btc_move_since_close()
+        info["btc_move_pct"] = round(btc_move, 2)
+        if abs(btc_move) < BTC_MIN_MOVE_PCT:
+            return basis, info
+        beta = self._crypto_beta(symbol)
+        r2 = float(getattr(self, "_beta_r2", 0.0))
+        info["beta"] = round(beta, 3)
+        info["beta_r2"] = round(r2, 3)
+        if r2 < 0.3:                 # 联动不显著：宁可不动，避免用错误的 beta 造出新噪声
+            info["skip_reason"] = f"beta 拟合度不足（R²={r2:.2f}），不做调整"
+            return basis, info
+        adj = ((1 + basis / 100) / (1 + beta * btc_move / 100) - 1) * 100
+        info["adjusted"] = round(adj, 2)
+        if abs(adj) > abs(basis):        # 模型不合理：调整后更极端，保留原值
+            return basis, info
+        if abs(basis - adj) < BTC_ADJ_MIN_PCT:
+            return basis, info
+        info["applied"] = True
+        return adj, info
+
+    # -- 标的映射自检 ----------------------------------------------------
+    def validate_symbols(self, threshold_pct: float = 25.0, disable: bool = True) -> dict[str, Any]:
+        """逐标的核对「永续价 vs 美股现价」，偏离过大判为映射错误并停用。"""
+        rows = self.symbols()
+        checked, bad = 0, []
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS symbol_checks ("
+                " symbol TEXT PRIMARY KEY, perp REAL, us_price REAL, deviation_pct REAL,"
+                " ok INTEGER, note TEXT, ts REAL);"
+            )
+        for row in rows:
+            symbol = str(row.get("symbol"))
+            try:
+                ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False) or {}
+                perp = _num(ticker.get("lastPrice"), 0.0) or 0.0
+                us_close, _raw = self._us_quote(symbol)
+                if not perp or not us_close:
+                    continue
+                dev = (perp / us_close - 1) * 100
+                ok = abs(dev) <= threshold_pct
+                note = "" if ok else f"偏离 {dev:+.1f}%，疑似标的映射错误"
+                checked += 1
+                if not ok:
+                    bad.append({"symbol": symbol, "perp": perp, "us": us_close,
+                                "deviation_pct": round(dev, 2)})
+                    if disable:
+                        with self._connect() as conn:
+                            conn.execute("UPDATE symbols SET enabled=0 WHERE symbol=?", (symbol,))
+                        self._audit("symbol.mapping_error", {"symbol": symbol, "dev": round(dev, 2)})
+                with self._connect() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO symbol_checks(symbol,perp,us_price,deviation_pct,ok,note,ts)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (symbol, perp, us_close, round(dev, 2), int(ok), note, time.time()),
+                    )
+            except Exception:  # noqa: BLE001
+                continue
+        return {"checked": checked, "bad": bad, "ts": time.time()}
+
+    # -- 数据保留（必须在服务进程内执行，否则会产生属主错误的 WAL 文件）----
+    def prune_data(self, snapshots_days: int = 14, decisions_days: int = 30,
+                   runs_days: int = 90, news_days: int = 90) -> dict[str, int]:
+        plan = [("snapshots", snapshots_days), ("signals", snapshots_days),
+                ("signal_outcomes", decisions_days), ("decisions", decisions_days),
+                ("runs", runs_days), ("news", news_days)]
+        removed: dict[str, int] = {}
+        with self._connect() as conn:
+            for table, days in plan:
+                try:
+                    cur = conn.execute(f"DELETE FROM {table} WHERE ts < ?",
+                                       (time.time() - days * 86400,))
+                    removed[table] = cur.rowcount
+                except Exception as exc:  # noqa: BLE001
+                    removed[table] = -1
+                    self._audit("prune.failed", {"table": table, "error": str(exc)[:120]})
+        return {"removed": removed, "ts": time.time()}
+
+    # -- 实时对账（独立于调度，成交结束数秒内落库）------------------------
+    def reconcile_trades(self) -> dict[str, int]:
+        """把交易所真实持仓与 trades 表对齐：平掉的立刻归档，新开的立刻建档。"""
+        try:
+            positions = self.positions()
+        except Exception as exc:  # noqa: BLE001
+            self._audit("reconcile.positions_failed", {"error": str(exc)[:120]})
+            return {"closed": 0, "created": 0}
+        created = 0
+        for pos in positions:
+            try:
+                if self._ensure_trade_for_position(pos):
+                    created += 1
+            except Exception:  # noqa: BLE001
+                continue
+        closed = 0
+        try:
+            closed = self._watch_trades(positions)
+        except Exception as exc:  # noqa: BLE001
+            self._audit("reconcile.watch_failed", {"error": str(exc)[:120]})
+        return {"closed": closed, "created": created}
+
+    def _reconcile_loop(self) -> None:
+        """每 5 秒对账一次，与 15 分钟交易调度完全解耦。"""
+        self._stop.wait(3)
+        while not self._stop.is_set():
+            try:
+                self.reconcile_trades()
+            except Exception:  # noqa: BLE001
+                pass
+            self._stop.wait(5)
+
+    # -- 多周期方向与关键支撑压力位 --------------------------------------
+    def _structure(self, symbol: str) -> dict[str, Any]:
+        """返回 4h 方向、1h 时机、以及最近支撑/压力位。"""
+        out: dict[str, Any] = {"symbol": symbol}
+        try:
+            k4 = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": symbol, "interval": "4h", "limit": 120}, signed=False) or []
+            k1 = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": symbol, "interval": "1h", "limit": 160}, signed=False) or []
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = str(exc)[:120]
+            return out
+        if len(k4) < 30 or len(k1) < 40:
+            out["error"] = "K 线不足"
+            return out
+
+        closes4 = [float(k[4]) for k in k4]
+        ema4 = _ema_calc(closes4[-40:], HTF_DIRECTION_EMA)
+        slope4 = (ema4 - _ema_calc(closes4[-46:-6], HTF_DIRECTION_EMA)) / ema4 * 100 if len(closes4) >= 46 else 0.0
+        px4 = closes4[-1]
+        if px4 > ema4 and slope4 > 0.05:
+            direction = 1
+        elif px4 < ema4 and slope4 < -0.05:
+            direction = -1
+        else:
+            direction = 0
+        out["htf"] = {"ema20_4h": round(ema4, 4), "price_4h": round(px4, 4),
+                      "slope_pct": round(slope4, 3), "direction": direction}
+
+        closes1 = [float(k[4]) for k in k1]
+        ema9 = _ema_calc(closes1[-30:], MTF_TIMING[0])
+        ema21 = _ema_calc(closes1[-60:], MTF_TIMING[1])
+        timing = 1 if closes1[-1] > ema9 > ema21 else (-1 if closes1[-1] < ema9 < ema21 else 0)
+        out["mtf"] = {"ema9_1h": round(ema9, 4), "ema21_1h": round(ema21, 4), "timing": timing}
+
+        # 摆动高低点：左右各 2 根确认
+        def pivots(bars: list) -> tuple[list[float], list[float]]:
+            highs, lows = [], []
+            for i in range(2, len(bars) - 2):
+                h = float(bars[i][2])
+                l = float(bars[i][3])
+                if h >= max(float(bars[i-1][2]), float(bars[i-2][2]), float(bars[i+1][2]), float(bars[i+2][2])):
+                    highs.append(h)
+                if l <= min(float(bars[i-1][3]), float(bars[i-2][3]), float(bars[i+1][3]), float(bars[i+2][3])):
+                    lows.append(l)
+            return highs, lows
+
+        price = closes4[-1]
+        highs, lows = pivots(k4[-80:])
+        highs1, lows1 = pivots(k1[-120:])
+        all_highs = highs + highs1
+        all_lows = lows + lows1
+        resistances = sorted([h for h in all_highs if h > price * 1.0005])
+        supports = sorted([l for l in all_lows if l < price * 0.9995], reverse=True)
+        nearest_res = resistances[0] if resistances else None
+        nearest_sup = supports[0] if supports else None
+        out["levels"] = {
+            "price": round(price, 4),
+            "resistance": round(nearest_res, 4) if nearest_res else None,
+            "support": round(nearest_sup, 4) if nearest_sup else None,
+            "room_up_pct": round((nearest_res / price - 1) * 100, 2) if nearest_res else None,
+            "room_down_pct": round((1 - nearest_sup / price) * 100, 2) if nearest_sup else None,
+        }
+        return out
+
+    # -- 空头方向闸 ------------------------------------------------------
+    def _market_regime(self) -> dict[str, Any]:
+        """用 QQQ 当日涨跌判断大盘方向（qt.gtimg.cn，GBK 编码）。"""
+        out = {"qqq_pct": None, "trend": 0}
+        try:
+            raw = urllib.request.urlopen(
+                urllib.request.Request("https://qt.gtimg.cn/q=usQQQ",
+                                       headers={"User-Agent": "Mozilla/5.0"}),
+                timeout=8).read().decode("gbk", "replace")
+            fields = raw.split('"')[1].split("~")
+            cur, prev = float(fields[3]), float(fields[4])
+            pct = (cur / prev - 1) * 100 if prev else 0.0
+            out["qqq_pct"] = round(pct, 3)
+            out["trend"] = -1 if pct <= -0.3 else (1 if pct >= 0.3 else 0)
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = str(exc)[:120]
+        return out
+
+    def _short_gate(self, symbol: str, row: dict[str, Any] | None) -> tuple[bool, list[str], dict]:
+        """判断这笔空单是否有足够理由。返回 (是否允许, 命中的确认项, 快照)。"""
+        hits: list[str] = []
+        snap: dict[str, Any] = {"symbol": symbol}
+        row = row or {}
+
+        # 1) 套利盘主导：基差够大且资金费率拥挤
+        basis = abs(float(row.get("basis") or 0.0))
+        funding = abs(float(row.get("funding") or 0.0))
+        snap["arbitrage"] = {"basis": round(basis, 2), "funding_apr": round(funding, 0)}
+        if basis >= BASIS_THRESHOLD and funding >= 100:
+            hits.append(f"套利盘主导（基差 {basis:.2f}%、费率年化 {funding:.0f}%）")
+
+        # 2)(4) 重大利空 / 公司暴雷
+        try:
+            news = self.news_recent(60)
+        except Exception:  # noqa: BLE001
+            news = []
+        try:
+            from .trading_extra import COMPANY_MAP as company_map
+            rev = {v + "USDT": k for k, v in company_map.items()}
+        except Exception:  # noqa: BLE001
+            rev = {}
+        keyword = rev.get(symbol, "")
+        cutoff6 = time.time() - 6 * 3600
+        for item in news:
+            if float(item.get("ts") or 0) < cutoff6:
+                continue
+            if int(item.get("importance") or 0) < 3:
+                continue
+            title = str(item.get("title") or "")
+            if keyword and keyword.lower() not in title.lower():
+                continue
+            if int(item.get("sentiment") or 0) < 0:
+                hits.append(f"重大利空（{title[:36]}）")
+                break
+        for item in news:
+            if float(item.get("ts") or 0) < time.time() - 24 * 3600:
+                continue
+            title = str(item.get("title") or "")
+            if keyword and keyword.lower() not in title.lower():
+                continue
+            if any(w in title for w in SHORT_BLOWUP_WORDS):
+                hits.append(f"公司暴雷（{title[:36]}）")
+                break
+        try:
+            evs = self._upcoming_events(symbol, hours=24)
+            if evs:
+                hits.append(f"24 小时内事件（{evs[0].get('kind')}）")
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 3) 板块走弱
+        try:
+            ks = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": symbol, "interval": "15m", "limit": 2}, signed=False) or []
+            move = (float(ks[-1][4]) / float(ks[-2][1]) - 1) * 100 if len(ks) >= 2 else 0.0
+            snap["move_15m"] = round(move, 2)
+            if move <= -0.5:
+                hits.append(f"本标的 15m {move:+.2f}% 走弱")
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 5) 大盘下行
+        regime = self._market_regime()
+        snap["market"] = regime
+        if regime["trend"] < 0:
+            hits.append(f"大盘下行（QQQ {regime['qqq_pct']:+.2f}%）")
+
+        allowed = bool(hits) or not SHORT_CONFIRM_REQUIRED
+        return allowed, hits, snap
+
+    # -- 板块离散度：动量腿 / 回归腿 --------------------------------
+    def _sector_gap_layer(self, rows: list[dict[str, Any]]) -> int:
+        """同质配对内的板块离散度：按拥挤度自动在动量腿与回归腿之间切换。
+
+        休市时段关闭：此时 d 是两个「开盘跳空预期」之差，不是真实错价。
+        """
+        if self._us_session() == "closed":
+            return 0
+        index = {str(r.get("symbol")): r for r in rows if not r.get("error")}
+        seen: set[tuple[str, str]] = set()
+        hits = 0
+        for a, b in RV_PAIRS:
+            pair = tuple(sorted((a, b)))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            ra, rb = index.get(a), index.get(b)
+            if not ra or not rb:
+                continue
+            if ra.get("basis_pct") is None or rb.get("basis_pct") is None:
+                continue
+            if ra.get("triggered") or rb.get("triggered"):
+                continue
+            vol_ok = (float(ra.get("quote_volume") or 0) >= VOLUME_MIN
+                      and float(rb.get("quote_volume") or 0) >= VOLUME_MIN)
+            if not vol_ok:
+                continue
+
+            d = float(ra["basis_pct"]) - float(rb["basis_pct"])
+            rich, poor = (ra, rb) if d > 0 else (rb, ra)
+            funding_apr = max(abs(float(ra.get("funding_apr") or 0)),
+                              abs(float(rb.get("funding_apr") or 0)))
+            crowded = funding_apr >= 100
+
+            rel = 0.0
+            try:
+                ka = self._gw("GET", "/fapi/v1/klines",
+                              {"symbol": a, "interval": "1d", "limit": 21}, signed=False) or []
+                kb = self._gw("GET", "/fapi/v1/klines",
+                              {"symbol": b, "interval": "1d", "limit": 21}, signed=False) or []
+                if len(ka) >= 21 and len(kb) >= 21:
+                    rel = ((float(ka[-1][4]) / float(ka[0][1]))
+                           - (float(kb[-1][4]) / float(kb[0][1]))) * 100
+            except Exception:  # noqa: BLE001
+                rel = 0.0
+
+            try:
+                km = self._gw("GET", "/fapi/v1/klines",
+                              {"symbol": rich["symbol"], "interval": "15m", "limit": 3}, signed=False) or []
+                move = (float(km[-1][4]) / float(km[-2][1]) - 1) * 100 if len(km) >= 2 else 0.0
+            except Exception:  # noqa: BLE001
+                move = 0.0
+
+            same_direction = (rel > 0) == (d > 0)
+            tag = None
+            target = None
+            reason = ""
+
+            if crowded:
+                # 拥挤 → 回归：只做「已经走平」的那一方
+                if abs(d) < SECTOR_GAP_ABS_MIN:
+                    continue
+                if abs(move) >= 1.0:
+                    continue
+                target = "SHORT" if d > 0 else "LONG"
+                tag, reason = "sector_reversion", (
+                    f"回归腿：{rich['symbol']} 基差高出 {abs(d):.2f}pct、"
+                    f"费率拥挤（{funding_apr:.0f}% 年化）、15m 已走平 {move:+.2f}%"
+                )
+                node = rich
+            else:
+                # 不拥挤 → 动量腿（强者恒强），要求方向与 20 日相对强度一致
+                if abs(d) < SECTOR_GAP_MOMENTUM_MIN or not same_direction:
+                    continue
+                if abs(rel) < SECTOR_GAP_REL_MIN:
+                    continue
+                if move * (1 if d > 0 else -1) <= 0:
+                    continue  # 领先者当下没在涨，动量不成立
+                node = rich
+                target = "LONG" if d > 0 else "SHORT"
+                tag, reason = "sector_momentum", (
+                    f"动量腿：{rich['symbol']} 基差高出 {abs(d):.2f}pct、20 日相对强 {rel:+.1f}%、"
+                    f"费率不拥挤（{funding_apr:.0f}%）、15m {move:+.2f}%"
+                )
+
+            if not tag or not target or node is None:
+                continue
+            if node.get("signal_kind"):
+                continue
+            node["side"] = target
+            node["triggered"] = True
+            node["signal_kind"] = tag
+            node["skip_reason"] = reason
+            hits += 1
+        return hits
+
+    # -- 事件驱动：顺势腿（默认）/ 反转腿（例外）---------------------
+    def _event_reversal_layer(self, rows: list[dict[str, Any]]) -> int:
+        """重要新闻 + 短时异动。默认顺势抢先手，只有「砸过头」才反手抢回归。"""
+        try:
+            from .trading_extra import COMPANY_MAP as company_map  # 延迟导入避免循环依赖
+        except Exception:  # noqa: BLE001
+            company_map = {}
+        try:
+            news = self.news_recent(40)
+        except Exception:  # noqa: BLE001
+            return 0
+        cutoff = time.time() - EVENT_WINDOW_MIN * 60
+        hot: dict[str, dict] = {}
+        for item in news:
+            if float(item.get("ts") or 0) < cutoff:
+                continue
+            if int(item.get("importance") or 0) < 3:
+                continue
+            text = str(item.get("title") or "")
+            for name, ticker in (company_map or {}).items():
+                symbol = ticker + "USDT"
+                if name.lower() in text.lower():
+                    hot.setdefault(symbol, {
+                        "title": text[:80],
+                        "senti": int(item.get("sentiment") or 0),
+                        "ts": float(item.get("ts") or 0),
+                    })
+        if not hot:
+            return 0
+        index = {str(r.get("symbol")): r for r in rows}
+        hits = 0
+        for symbol, info in hot.items():
+            row = index.get(symbol)
+            if not row or row.get("triggered"):
+                continue
+            try:
+                ks = self._gw("GET", "/fapi/v1/klines",
+                              {"symbol": symbol, "interval": "5m", "limit": 4}, signed=False) or []
+                if len(ks) < 3:
+                    continue
+                move = (float(ks[-2][4]) / float(ks[-2][1]) - 1) * 100
+            except Exception:  # noqa: BLE001
+                continue
+
+            senti = info["senti"]
+            crowded = False
+            try:
+                premium = self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False) or {}
+                crowded = abs(float(premium.get("lastFundingRate") or 0) * 3 * 365 * 100) >= 100
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 反转腿：已经砸过头（|move| ≥ 2%）且方向与新闻一致 → 抢回归
+            if abs(move) >= EVENT_OVERREACT_MOVE and (move > 0) == (senti > 0):
+                side = "SHORT" if move > 0 else "LONG"
+                tag = "event_reversal"
+                why = (f"反转腿：5 分钟 {move:+.2f}% 与新闻情绪 {senti:+d} 同向且过热，"
+                       f"抢回归｜{info['title']}")
+                row["tp_pct"] = EVENT_REVERSAL_TP
+                row["sl_pct"] = EVENT_REVERSAL_SL
+            else:
+                # 顺势腿：还没跑完（|move| < 0.8%）时顺着新闻方向抢
+                if abs(move) >= EVENT_MOMENTUM_MAX_MOVE or senti == 0:
+                    continue
+                side = "LONG" if senti > 0 else "SHORT"
+                tag = "event_momentum"
+                why = (f"顺势腿：新闻情绪 {senti:+d}，5 分钟仅 {move:+.2f}%（还没跑完），"
+                       f"抢先手｜{info['title']}")
+                row["tp_pct"] = float(row.get("tp_pct") or 2.0)
+                row["sl_pct"] = float(row.get("sl_pct") or 1.5)
+            if crowded and tag == "event_momentum":
+                continue  # 费率极端拥挤时，不追情绪
+            row["side"] = side
+            row["triggered"] = True
+            row["signal_kind"] = tag
+            row["skip_reason"] = why
+            hits += 1
+        return hits
+
+    # -- 按腿统计 --------------------------------------------------------
+    def stats_legs(self, days: int = 30) -> dict[str, Any]:
+        """按信号腿统计：笔数、胜率、平均盈亏、累计盈亏。"""
+        since = time.time() - days * 86400
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(kind,'unknown') AS kind, COALESCE(pnl_net, pnl, 0) AS pnl,"
+                " COALESCE(slippage_bps, 0) AS slip FROM trades "
+                "WHERE exit_ts IS NOT NULL AND exit_ts > ?", (since,)
+            ).fetchall()
+        agg: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            kind = str(r["kind"])
+            pnl = float(r["pnl"] or 0)
+            a = agg.setdefault(kind, {"kind": kind, "trades": 0, "wins": 0,
+                                      "pnl": 0.0, "best": 0.0, "worst": 0.0})
+            a["trades"] += 1
+            a["pnl"] += pnl
+            a["best"] = max(a["best"], pnl)
+            a["worst"] = min(a["worst"], pnl)
+            a["_slip_sum"] = a.get("_slip_sum", 0.0) + float(r["slip"] or 0)
+            if pnl > 0:
+                a["wins"] += 1
+        out = []
+        for a in agg.values():
+            a["win_rate"] = round(a["wins"] / a["trades"] * 100, 1) if a["trades"] else 0.0
+            a["avg_slippage_bps"] = round(float(a.get("_slip_sum", 0.0)) / a["trades"], 2) if a["trades"] else 0.0
+            a["avg_pnl"] = round(a["pnl"] / a["trades"], 3) if a["trades"] else 0.0
+            a["pnl"] = round(a["pnl"], 3)
+            out.append(a)
+        out.sort(key=lambda x: -x["pnl"])
+        return {"days": days, "legs": out}
+
+    def _pre_trade_checks(self, candidate: dict[str, Any], account: dict[str, Any]) -> tuple[bool, list[str], dict]:
+        """返回 (是否通过, 失败原因, 决策快照)。每一笔都必须独立过一遍。"""
+        symbol = str(candidate.get("symbol"))
+        side = str(candidate.get("side"))
+        entry = float(candidate.get("entry") or 0)
+        reasons: list[str] = []
+        snapshot: dict[str, Any] = {"symbol": symbol, "side": side, "entry": entry,
+                                    "ts": time.time(), "checks": {}}
+
         equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
         available = _num(account.get("availableBalance"), 0.0) or 0.0
         notional = equity * POSITION_MULT
         required = notional / LEVERAGE * 1.02
+        snapshot["checks"]["sizing"] = {"equity": equity, "notional": notional,
+                                        "required_margin": round(required, 2),
+                                        "available": available}
+        if available < required:
+            reasons.append(f"可用 {available:.2f} < 需要 {required:.2f}")
+
+        positions = self.positions()
+        same = [p for p in positions if str(p.get("symbol")) == symbol]
+        snapshot["checks"]["existing_position"] = len(same)
+        if same:
+            reasons.append(f"{symbol} 已有持仓，不重复开仓")
+
+        limit = MAX_POSITIONS
+        snapshot["checks"]["positions"] = len(positions)
+        if len(positions) >= limit:
+            reasons.append(f"持仓数 {len(positions)} 已达上限 {limit}")
+
+        # 基差/资金费性价比：基差必须显著大于持有期内要付的资金费，否则边际被吃光
+        try:
+            basis_now = float(candidate.get("basis") or 0.0)
+            funding_8h = abs(float(candidate.get("funding") or 0.0)) / 3 / 365
+            if basis_now and funding_8h:
+                ratio = abs(basis_now) / funding_8h
+                snapshot["checks"]["basis_funding_ratio"] = round(ratio, 2)
+                if ratio < MIN_BASIS_FUNDING_RATIO:
+                    reasons.append(f"基差/资金费比 {ratio:.1f} < {MIN_BASIS_FUNDING_RATIO}（价差被资金费磨掉）")
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 盘口深度与不平衡：太小或单边挂单，成交会明显滑点
+        try:
+            book = self._gw("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}, signed=False) or {}
+            bid = float(book.get("bidPrice") or 0)
+            ask = float(book.get("askPrice") or 0)
+            bid_q = float(book.get("bidQty") or 0)
+            ask_q = float(book.get("askQty") or 0)
+            book_notional = bid * bid_q + ask * ask_q
+            imb = (bid_q - ask_q) / (bid_q + ask_q) if (bid_q + ask_q) else 0.0
+            snapshot["checks"]["book"] = {"notional": round(book_notional, 1), "imbalance": round(imb, 3)}
+            if book_notional and book_notional < MIN_BOOK_NOTIONAL:
+                reasons.append(f"盘口太薄（一档合计 {book_notional:.0f} U）")
+            if abs(imb) > MAX_BOOK_IMBALANCE:
+                reasons.append(f"盘口单边挂单异常（不平衡 {imb:+.2f}）")
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 点差过滤：买卖价差过宽，一次进出的滑点就把 1.5% 止损吃掉一截
+        try:
+            book = self._gw("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}, signed=False) or {}
+            bid = float(book.get("bidPrice") or 0)
+            ask = float(book.get("askPrice") or 0)
+            if bid > 0 and ask > 0:
+                mid = (bid + ask) / 2
+                spread_pct = (ask - bid) / mid * 100
+                snapshot["checks"]["spread_pct"] = round(spread_pct, 4)
+                if spread_pct > MAX_SPREAD_PCT:
+                    reasons.append(f"点差 {spread_pct:.3f}% > {MAX_SPREAD_PCT}%")
+        except Exception as exc:  # noqa: BLE001
+            snapshot["checks"]["spread_pct"] = f"err:{str(exc)[:40]}"
+
+        # 量价确认：最近 5 分钟成交额相对 24h 均值太冷，说明无人接力
+        try:
+            ratio = self._volume_confirm(symbol)
+            snapshot["checks"]["volume_ratio_5m"] = ratio
+            if ratio < 0.3:
+                reasons.append(f"量能不配合（5m 量能仅 24h 均值的 {ratio:.2f} 倍）")
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 时段约束：盘外（暗盘）报价噪声大，只允许回归腿，不做动量追势
+        session = self._us_session()
+        snapshot["checks"]["session"] = session
+        if session != "rth" and str(candidate.get("signal_kind") or "") == "sector_momentum":
+            reasons.append(f"盘外（{session}）不做动量腿")
+
+        # 多周期方向 + 关键位攻防（4h 定方向、1h 定时机、15m 定买点）
+        try:
+            st = self._structure(symbol)
+            snapshot["checks"]["structure"] = st
+            htf = st.get("htf") or {}
+            mtf = st.get("mtf") or {}
+            lv = st.get("levels") or {}
+            direction = int(htf.get("direction") or 0)
+            timing = int(mtf.get("timing") or 0)
+            if side == "LONG":
+                if direction < 0:
+                    reasons.append("4h 方向向下，禁止逆势做多")
+                if timing < 0:
+                    reasons.append("1h 结构向下，入场时机不对")
+                room = lv.get("room_up_pct")
+                if room is not None and room < MIN_ROOM_PCT:
+                    reasons.append(f"距上方压力仅 {room:.2f}%，空间不足")
+                if room is not None and room < LEVEL_PROXIMITY_PCT * 4 and timing <= 0:
+                    reasons.append("贴近压力且 1h 无上行动能，转折风险")
+            else:
+                if direction > 0:
+                    pass  # 由空头闸负责（大盘/板块/利空确认），这里只做结构提示
+                room = lv.get("room_down_pct")
+                if room is not None and room < MIN_ROOM_PCT:
+                    reasons.append(f"距下方支撑仅 {room:.2f}%，空间不足")
+                if room is not None and room < LEVEL_PROXIMITY_PCT * 4 and timing >= 0:
+                    reasons.append("贴近支撑且 1h 无下行动能，转折风险")
+
+            # 用关键位修正止盈止损：止损放关键位外侧、止盈收在关键位内侧
+            entry = float(candidate.get("entry") or 0) or float(lv.get("price") or 0)
+            if entry:
+                if side == "LONG":
+                    sup = lv.get("support")
+                    res = lv.get("resistance")
+                    if sup:
+                        sl_price = sup * (1 - SL_BUFFER_PCT / 100)
+                        candidate["sl_pct"] = round(min(float(candidate.get("sl_pct") or SL_PCT),
+                                                        max((entry - sl_price) / entry * 100, SL_MIN_PCT)), 2)
+                    if res:
+                        tp_price = res * (1 - TP_BUFFER_PCT / 100)
+                        candidate["tp_pct"] = round(max(min(float(candidate.get("tp_pct") or TP_PCT),
+                                                            (tp_price - entry) / entry * 100), TP_MIN_PCT), 2)
+                else:
+                    sup = lv.get("support")
+                    res = lv.get("resistance")
+                    if res:
+                        sl_price = res * (1 + SL_BUFFER_PCT / 100)
+                        candidate["sl_pct"] = round(min(float(candidate.get("sl_pct") or SL_PCT),
+                                                        max((sl_price - entry) / entry * 100, SL_MIN_PCT)), 2)
+                    if sup:
+                        tp_price = sup * (1 + TP_BUFFER_PCT / 100)
+                        candidate["tp_pct"] = round(max(min(float(candidate.get("tp_pct") or TP_PCT),
+                                                            (entry - tp_price) / entry * 100), TP_MIN_PCT), 2)
+                snapshot["checks"]["levels_adjusted"] = {"tp_pct": candidate.get("tp_pct"),
+                                                        "sl_pct": candidate.get("sl_pct")}
+        except Exception as exc:  # noqa: BLE001
+            snapshot["checks"]["structure"] = {"error": str(exc)[:120]}
+
+        # 空头方向闸：做空必须有明确理由（套利/利空/板块弱/暴雷/大盘下行）
+        if side == "SHORT":
+            allowed, hits, gate_snap = self._short_gate(symbol, candidate)
+            snapshot["checks"]["short_gate"] = {"allowed": allowed, "hits": hits,
+                                                "detail": gate_snap}
+            if not allowed:
+                reasons.append("空头未获确认（无套利空间/无利空/板块不弱/大盘未跌）→ 只做多")
+
+        # 卫星仓位限制：二线标的同一时间最多 1 个
+        if symbol not in CORE_SYMBOLS:
+            satellites = [p for p in positions if str(p.get("symbol")) not in CORE_SYMBOLS]
+            snapshot["checks"]["satellites"] = len(satellites)
+            if len(satellites) >= MAX_SATELLITE_POSITIONS:
+                reasons.append(f"卫星仓位已达上限 {MAX_SATELLITE_POSITIONS} 个（{','.join(str(p.get('symbol')) for p in satellites)}）")
+
+        # 板块分散：同板块已有持仓则不再开，避免同涨同跌
+        try:
+            with self._connect() as conn:
+                rows = {r["symbol"]: r["sector"] for r in conn.execute("SELECT symbol, sector FROM symbols")}
+            sector = rows.get(symbol, "未分类")
+            held_sectors = {rows.get(str(p.get("symbol")), "未分类") for p in positions}
+            snapshot["checks"]["sector"] = {"self": sector, "held": sorted(held_sectors)}
+            if sector in held_sectors:
+                reasons.append(f"板块 {sector} 已有持仓，不做同板块叠加")
+        except Exception:  # noqa: BLE001
+            pass
+
+        mark = entry or 0.0
+        try:
+            ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False) or {}
+            vol = _num(ticker.get("quoteVolume"), 0.0) or 0.0
+            snapshot["checks"]["volume"] = vol
+            if vol < VOLUME_MIN:
+                reasons.append(f"成交额 {vol:.0f} < {VOLUME_MIN:.0f}")
+        except Exception as exc:  # noqa: BLE001
+            reasons.append(f"行情获取失败 {exc}")
+
+        card = self.context_cards()["cards"].get(symbol, {})
+        snapshot["checks"]["context"] = card
+        if card.get("veto"):
+            reasons.append(f"上下文否决（{','.join(card.get('event_flags') or []) or '事件风险'}）")
+        bias = int(card.get("bias") or 0)
+        if bias and ((bias > 0) != (side == "LONG")):
+            reasons.append("方向与上下文偏好冲突")
+
+        try:
+            events = self._upcoming_events(symbol, hours=72)
+            if events:
+                snapshot["checks"]["events"] = events
+                reasons.append(f"72 小时内有事件（{events[0].get('kind')}）")
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            ks = self._gw("GET", "/fapi/v1/klines",
+                          {"symbol": symbol, "interval": "15m", "limit": 20}, signed=False) or []
+            if len(ks) >= 15:
+                highs = [float(k[2]) for k in ks[-14:]]
+                lows = [float(k[3]) for k in ks[-14:]]
+                closes = [float(k[4]) for k in ks[-14:]]
+                atr = sum(h - l for h, l in zip(highs, lows)) / len(highs)
+                atr_pct = atr / closes[-1] * 100 if closes[-1] else 0.0
+                snapshot["checks"]["atr_pct_15m"] = round(atr_pct, 2)
+                # ATR 自适应：止损 1.2×ATR、止盈 1.8×ATR，带上下限
+                new_sl = min(max(ATR_SL_MULT * atr_pct, SL_MIN_PCT), SL_MAX_PCT)
+                new_tp = min(max(ATR_TP_MULT * atr_pct, TP_MIN_PCT), TP_MAX_PCT)
+                candidate["sl_pct"] = round(new_sl, 2)
+                candidate["tp_pct"] = round(new_tp, 2)
+                snapshot["checks"]["adaptive_tp_sl"] = {"tp_pct": candidate["tp_pct"],
+                                                       "sl_pct": candidate["sl_pct"]}
+                if atr_pct > 3.0:
+                    reasons.append(f"15m ATR {atr_pct:.2f}% 过大，止损易被扫")
+        except Exception:  # noqa: BLE001
+            pass
+
+        ok = not reasons
+        snapshot["result"] = "pass" if ok else "reject"
+        snapshot["reasons"] = reasons
+        try:
+            with self._connect() as conn:
+                conn.executescript(
+                    "CREATE TABLE IF NOT EXISTS decisions ("
+                    " id INTEGER PRIMARY KEY, ts REAL, symbol TEXT, side TEXT,"
+                    " result TEXT, reasons TEXT, snapshot TEXT);"
+                )
+                conn.execute(
+                    "INSERT INTO decisions(ts,symbol,side,result,reasons,snapshot) VALUES(?,?,?,?,?,?)",
+                    (time.time(), symbol, side, snapshot["result"],
+                     "；".join(reasons)[:400], json.dumps(snapshot, ensure_ascii=False)[:4000]),
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        return ok, reasons, snapshot
+
+    def _open(self, candidate: dict[str, Any], account: dict[str, Any]) -> bool:
+        equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
+        available = _num(account.get("availableBalance"), 0.0) or 0.0
         symbol = candidate["symbol"]
         side = candidate["side"]
         entry = float(candidate["entry"])
-        qty = float(candidate["qty"])
+        # 风险预算定仓：单笔最大亏损 = 权益 × 1%，再由止损距离反推名义
+        sl_pct = float(candidate.get("sl_pct") or SL_PCT)
+        risk_budget = equity * RISK_PER_TRADE_PCT / 100
+        notional = min(risk_budget / (sl_pct / 100), equity * POSITION_MULT) if sl_pct else equity * POSITION_MULT
+        required = notional / LEVERAGE * 1.02
+        filters = candidate.get("filters") or {}
+        step = filters.get("step", MIN_QTY)
+        qty = _round_qty(notional / entry, step) if entry else 0.0
+        candidate["notional"] = round(qty * entry, 2)
+        candidate["margin"] = round(qty * entry / LEVERAGE, 2)
         with self._connect() as conn:
             duplicate = conn.execute(
                 "SELECT id FROM trades WHERE source_signal_id=? LIMIT 1", (candidate["signal_id"],)
@@ -472,6 +1654,11 @@ class TradingService:
         except Exception as exc:  # noqa: BLE001
             self._record_skip(candidate["signal_id"], f"杠杆设置失败 {symbol}: {exc}", symbol)
             return False
+        # 用最终确定的百分比重算价格，避免「记录价」与「实际条件单价」不一致
+        final_sl_pct = float(candidate.get("sl_pct") or SL_PCT)
+        final_tp_pct = float(candidate.get("tp_pct") or TP_PCT)
+        candidate["sl"] = round(entry * (1 - final_sl_pct / 100 if side == "LONG" else 1 + final_sl_pct / 100), 6)
+        candidate["tp"] = round(entry * (1 + final_tp_pct / 100 if side == "LONG" else 1 - final_tp_pct / 100), 6)
         params = {
             "symbol": symbol, "side": "BUY" if side == "LONG" else "SELL",
             "positionSide": side, "type": "MARKET", "quantity": f"{qty:.2f}",
@@ -493,13 +1680,15 @@ class TradingService:
                          request=params, response=response, algo_id="", status=str(response.get("status") or "NEW"),
                          error=None, source_signal_id=candidate["signal_id"])
         entry_price = _num(response.get("avgPrice"), entry) or entry
+        slip_bps = round((entry_price - entry) / entry * 10000 * (1 if side == "LONG" else -1), 2) if entry else 0.0
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,tp_trigger,sl_trigger,margin,notional,note,source_signal_id,source)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,tp_trigger,sl_trigger,margin,notional,note,source_signal_id,source,kind,slippage_bps)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (symbol, side, qty, time.time(), entry_price, candidate["tp"], candidate["sl"],
                  candidate["margin"], candidate["notional"], f"signal={candidate['signal_id']} order={order_id}",
-                 candidate["signal_id"], "userTrades"),
+                 candidate["signal_id"], "userTrades",
+                 str(candidate.get("signal_kind") or candidate.get("reason") or "basis"), slip_bps),
             )
         # protection immediately; no new position may remain unprotected
         position = {
@@ -509,11 +1698,47 @@ class TradingService:
         }
         protected = self.ensure_protection(position)
         if not protected:
-            self._audit("position.unprotected", {"symbol": symbol, "side": side})
+            # 先重试一次：用交易所最新标记价重算触发价，
+            # 避免价格瞬间跳动导致「会立即触发」被拒后直接砍仓。
+            try:
+                time.sleep(1.2)
+                fresh = [
+                    p for p in self.positions()
+                    if str(p.get("symbol")) == symbol and str(p.get("positionSide")) == side
+                ]
+                if fresh:
+                    protected = self.ensure_protection(fresh[0])
+                    if protected:
+                        self._audit("position.protection_retry_ok", {"symbol": symbol, "side": side})
+            except Exception as exc:  # noqa: BLE001
+                self._audit("position.protection_retry_failed", {"symbol": symbol, "error": str(exc)[:150]})
+        if not protected:
+            # 仍失败：硬约束，立刻市价平仓，绝不留裸仓
+            self._audit("position.unprotected", {"symbol": symbol, "side": side, "action": "force_close"})
+            try:
+                self._close_position(symbol, side, qty)
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE trades SET exit_ts=?, exit_price=?, exit_reason=?, note=? "
+                        "WHERE symbol=? AND side=? AND exit_ts IS NULL",
+                        (time.time(), entry_price, "保护失败平仓", "protection_failed", symbol, side),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self._audit("position.force_close_failed", {"symbol": symbol, "error": str(exc)[:200]})
+            return False
         return True
 
     def _record_skip(self, signal_id: int | None, reason: str, symbol: str | None = None) -> None:
         self._last_skips.append({"signal_id": signal_id, "symbol": symbol, "reason": reason})
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO decisions(ts,symbol,side,result,reasons,snapshot) VALUES(?,?,?,?,?,?)",
+                    (time.time(), str(symbol or ""), "", "reject", reason[:400],
+                     json.dumps({"signal_id": signal_id, "reason": reason}, ensure_ascii=False)[:2000]),
+                )
+        except Exception:  # noqa: BLE001
+            pass
         if signal_id is None:
             return
         with self._connect() as conn:
@@ -524,7 +1749,7 @@ class TradingService:
         return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
 
     # -- run --------------------------------------------------------------
-    def run_once(self, *, execute: bool = True) -> dict[str, Any]:
+    def run_once(self, *, execute: bool = True, mode: str = "auto") -> dict[str, Any]:
         with self._lock:
             started = time.time()
             error = None
@@ -534,6 +1759,18 @@ class TradingService:
                 scan = self.scan()
                 account = self.account()
                 positions = self.positions()
+                # 跨 UTC 日自动解除「单日亏损」风控（手动 kill 不解除）
+                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                if self._kill and self._control_reason == RISK_REASON and not getattr(self, "_risk_day", None):
+                    # 老版本控制文件没有 risk_day：按今天记录，避免重启就解除风控
+                    self._risk_day = today
+                    self._save_control()
+                if (self._kill and self._control_reason == RISK_REASON
+                        and getattr(self, "_risk_day", None) != today):
+                    self._kill = False
+                    self._control_reason = None
+                    self._risk_off = False
+                    self._save_control()
                 # Daily loss circuit breaker: if margin falls >20% from today's
                 # first recorded equity, only protective/close work is allowed.
                 margin_now = _num(account.get("totalMarginBalance"), 0.0) or 0.0
@@ -546,7 +1783,8 @@ class TradingService:
                     self._risk_off = margin_now < float(first["margin"]) * 0.8
                     if self._risk_off and not self._kill:
                         self._kill = True
-                        self._control_reason = "单日亏损超过权益20%：只平不开"
+                        self._control_reason = RISK_REASON
+                        self._risk_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                         self._save_control()
                 # Always repair protection for existing positions.
                 stop_online = True
@@ -554,14 +1792,45 @@ class TradingService:
                     self._ensure_trade_for_position(position)
                     if not self.ensure_protection(position):
                         stop_online = False
+                run_mode = session_mode() if mode in ("auto", "", None) else str(mode)
                 if execute and (self._paused or self._kill):
                     error = self._control_reason or ("连续下单失败，已暂停开新仓" if self._paused else "kill: 只平不开")
                 elif execute and not self._risk_off:
-                    if len(positions) < MAX_POSITIONS:
-                        candidates = self.plan(scan)
-                        for row in candidates:
+                    if True:  # 仓位是否已满交由清单判定，确保「为什么没开」能落库
+                        cards = self.context_cards()["cards"]
+                        if run_mode == "intraday":
+                            raw = self.intraday_candidates(account)
+                            candidates = []
+                            for c in raw:
+                                ok, why = self._ctx_allows(c["symbol"], c["side"], cards)
+                                if ok:
+                                    candidates.append(c)
+                                else:
+                                    self._record_skip(c["signal_id"], f"{why}（盘中）", c["symbol"])
+                        else:
+                            candidates = []
+                            for c in self.plan(scan):
+                                ok, why = self._ctx_allows(c["symbol"], c["side"], cards)
+                                if ok:
+                                    candidates.append(c)
+                                else:
+                                    self._record_skip(c["signal_id"], f"{why}（闭市）", c["symbol"])
+                        candidates.sort(
+                            key=lambda r: (-abs(float(r.get("basis") or 0)), -float(r.get("vol") or 0))
+                        )
+                        for idx, row in enumerate(candidates):
                             if len(self.positions()) >= MAX_POSITIONS:
+                                # 仓位已满：剩余候选也要留痕，方便事后复盘「当时为什么没开」
+                                for rest in candidates[idx:]:
+                                    self._record_skip(rest.get("signal_id"),
+                                                      f"仓位已满（{MAX_POSITIONS} 个），本轮未评估",
+                                                      rest.get("symbol"))
                                 break
+                            ok, why, _snap = self._pre_trade_checks(row, account)
+                            if not ok:
+                                self._record_skip(row.get("signal_id"), "开仓前校验未通过：" + "；".join(why),
+                                                  row.get("symbol"))
+                                continue
                             if self._open(row, account):
                                 opened += 1
                                 self._consecutive_failures = 0
@@ -575,6 +1844,7 @@ class TradingService:
                 error = str(exc)
                 self._write_run(started, {"scanned": 0, "triggered": 0}, 0, error, {}, self._last_skips, 0)
             summary = self.summary()
+            summary["mode"] = locals().get("run_mode", mode)
             summary["actions"] = {"opened": opened}
             summary["error"] = error
             return summary
@@ -602,12 +1872,32 @@ class TradingService:
             update = _num(position.get("updateTime"), 0.0)
             if update and update > 1e12:
                 entry_ts = update / 1000
+            # 接管已有仓位时，把交易所端已有的条件单触发价回填，避免 exit_reason 误判成「手动」
+            tp_price = sl_price = None
+            try:
+                for algo in self.open_algo_orders():
+                    if str(algo.get("symbol")) != symbol or str(algo.get("positionSide")) != side:
+                        continue
+                    kind = str(algo.get("type") or algo.get("orderType") or "")
+                    price = _num(algo.get("triggerPrice"), None)
+                    if kind == "TAKE_PROFIT_MARKET" and price:
+                        tp_price = price
+                    elif kind == "STOP_MARKET" and price:
+                        sl_price = price
+            except Exception:
+                pass
             conn.execute(
                 "INSERT OR IGNORE INTO trades(symbol,side,qty,entry_ts,entry_price,tp_trigger,sl_trigger,"
                 "margin,notional,note,source_signal_id,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (symbol, side, qty, entry_ts, entry, None, None, margin, notional,
+                (symbol, side, qty, entry_ts, entry, tp_price, sl_price, margin, notional,
                  "adopted existing exchange position", signal_id, "derived"),
             )
+            if tp_price or sl_price:
+                conn.execute(
+                    "UPDATE trades SET tp_trigger=?, sl_trigger=? "
+                    "WHERE symbol=? AND side=? AND exit_ts IS NULL",
+                    (tp_price, sl_price, symbol, side),
+                )
 
     def _close_position(self, symbol: str, position_side: str, qty: float) -> dict[str, Any]:
         """Manual market close; cancel that position's algo orders first."""
@@ -650,6 +1940,29 @@ class TradingService:
             symbol = str(row.get("symbol"))
             if symbol in live:
                 continue
+            # 关键校验：用交易所真实仓位决定能否归档。
+            # 规则：同一 symbol+side 的全部未平记录合计数量 > 交易所持仓数量时，
+            # 说明最早的几笔已经被平掉（含平掉后立刻重新开仓的情形），按先进先出归档。
+            try:
+                exch_qty = sum(
+                    abs(_num(p.get("positionAmt"), 0.0) or 0.0)
+                    for p in self.positions()
+                    if str(p.get("symbol")) == symbol
+                    and str(p.get("positionSide") or "") == str(row.get("side"))
+                )
+            except Exception:  # noqa: BLE001
+                exch_qty = 0.0
+            try:
+                open_qty = sum(
+                    abs(float(r.get("qty") or 0))
+                    for r in open_rows
+                    if str(r.get("symbol")) == symbol and str(r.get("side")) == str(row.get("side"))
+                )
+            except Exception:  # noqa: BLE001
+                open_qty = float(row.get("qty") or 0)
+            if exch_qty >= open_qty - 1e-9 and exch_qty > 0:
+                continue  # 交易所仓位仍覆盖这些记录，不能归档
+
             entry_ts = float(row.get("entry_ts") or 0)
             entry_side = "BUY" if row.get("side") == "LONG" else "SELL"
             source = "derived"
@@ -689,13 +2002,31 @@ class TradingService:
                 reason = "止盈" if tp and exit_price >= tp else "止损" if sl and exit_price <= sl else "手动"
             else:
                 reason = "止盈" if tp and exit_price <= tp else "止损" if sl and exit_price >= sl else "手动"
+            # 成本：双边 taker 手续费 + 持有期资金费（按年化/8h 折算）
+            notional = abs(float(row["qty"]) * float(row["entry_price"]))
+            fees = notional * FEE_TAKER * 2
+            hours = max(0.0, (time.time() - entry_ts) / 3600)
+            funding_apr = abs(float(row.get("funding_apr") or 0.0))
+            funding_cost = notional * (funding_apr / 100) / 365 / 24 * hours
+            pnl_net = pnl - fees - funding_cost
             with self._connect() as conn:
                 conn.execute(
                     "UPDATE trades SET exit_ts=?, exit_price=?, pnl=?, roi_pct=?, exit_reason=?,"
-                    " holding_minutes=?, source=? WHERE id=?",
+                    " holding_minutes=?, source=?, fees=?, funding_cost=?, pnl_net=? WHERE id=?",
                     (time.time(), exit_price, pnl, pnl / margin * 100 if margin else 0,
-                     reason, (time.time() - entry_ts) / 60, source, row["id"]),
+                     reason, (time.time() - entry_ts) / 60, source,
+                     round(fees, 4), round(funding_cost, 4), round(pnl_net, 4), row["id"]),
                 )
+            # 清理残留条件单：仓位已平，closePosition 条件单必须撤掉，避免日后误触发
+            try:
+                for algo in self.open_algo_orders():
+                    if str(algo.get("symbol")) == symbol:
+                        algo_id = algo.get("algoId") or algo.get("algo_id")
+                        if algo_id:
+                            self._gw("DELETE", "/fapi/v1/algoOrder",
+                                     {"algoId": algo_id}, signed=True, confirm=True)
+            except Exception as exc:  # noqa: BLE001
+                self._audit("algo.cleanup_failed", {"symbol": symbol, "error": str(exc)[:120]})
             closed += 1
         return closed
 
@@ -746,7 +2077,8 @@ class TradingService:
             "unrealized_pnl": round(upnl, 2),
             "account_return_pct": round((margin / wallet - 1) * 100, 2) if wallet else 0.0,
             "position_return_pct": round(upnl / initial * 100, 2) if initial else 0.0,
-            "stop_online": stop_online, "risk_off": self._risk_off,
+            "stop_online": stop_online,
+            "risk_off": bool(self._risk_off or (self._kill and self._control_reason == RISK_REASON)),
             "positions": len(positions), "open_orders": len(algos),
             "ts": time.time(),
         }
@@ -849,10 +2181,21 @@ class TradingService:
             if not entry:
                 continue
             side = signal.get("side")
-            tp = entry * (1 + TP_PCT / 100 if side == "LONG" else 1 - TP_PCT / 100)
-            sl = entry * (1 - SL_PCT / 100 if side == "LONG" else 1 + SL_PCT / 100)
-            notional = equity * POSITION_MULT
+            with self._connect() as conn2:
+                cfg = conn2.execute(
+                    "SELECT tp_pct, sl_pct FROM symbols WHERE symbol=?", (signal["symbol"],)
+                ).fetchone()
+            tp_pct = float(cfg["tp_pct"]) if cfg and cfg["tp_pct"] is not None else TP_PCT
+            sl_pct = float(cfg["sl_pct"]) if cfg and cfg["sl_pct"] is not None else SL_PCT
+            tp = entry * (1 + tp_pct / 100 if side == "LONG" else 1 - tp_pct / 100)
+            sl = entry * (1 - sl_pct / 100 if side == "LONG" else 1 + sl_pct / 100)
+            # 风险预算定仓：单笔亏损上限 = 权益 × 1%，由止损距离反推名义
+            risk_budget = equity * RISK_PER_TRADE_PCT / 100
+            notional = min(risk_budget / (sl_pct / 100), equity * POSITION_MULT) if sl_pct else equity * POSITION_MULT
             qty = max(MIN_QTY, _round_qty(notional / entry))
+            cards = self.context_cards()["cards"]
+            card = cards.get(signal["symbol"]) or {}
+            ok_ctx, ctx_reason = self._ctx_allows(signal["symbol"], side, cards)
             out.append({
                 "sector": signal["sector"], "symbol": signal["symbol"],
                 "side": side, "side_cn": "多单" if side == "LONG" else "空单",
@@ -861,6 +2204,9 @@ class TradingService:
                 "margin": round(qty * entry / LEVERAGE, 2), "basis": round(signal["basis_pct"] or 0, 2),
                 "vol": round(signal["quote_volume"] or 0, 2), "funding": round(signal["funding_apr"] or 0, 2),
                 "signal_id": signal["id"],
+                "ctx_bias": int(card.get("bias") or 0), "ctx_total": int(card.get("total") or 0),
+                "ctx_veto": bool(card.get("veto")), "ctx_blocked": not ok_ctx,
+                "ctx_reason": ctx_reason, "ctx_events": card.get("event_flags") or [],
             })
         return out
 
@@ -927,7 +2273,10 @@ class TradingService:
         }
 
     def update_symbol(self, symbol: str, *, bias: int | None = None, enabled: bool | None = None,
-                      sector: str | None = None, note: str | None = None) -> dict[str, Any]:
+                      sector: str | None = None, note: str | None = None,
+                      tp_pct: float | None = None, sl_pct: float | None = None,
+                      fund_score: int | None = None, event_soon: bool | None = None,
+                      earnings_date: str | None = None) -> dict[str, Any]:
         updates = []
         values: list[Any] = []
         if bias is not None:
@@ -938,6 +2287,23 @@ class TradingService:
             updates.append("sector=?"); values.append(sector)
         if note is not None:
             updates.append("note=?"); values.append(note)
+        if tp_pct is not None:
+            if not (0 < float(tp_pct) <= 20):
+                raise ValueError("tp_pct 超出范围 (0,20]")
+            updates.append("tp_pct=?"); values.append(float(tp_pct))
+        if sl_pct is not None:
+            if not (0 < float(sl_pct) <= 20):
+                raise ValueError("sl_pct 超出范围 (0,20]")
+            updates.append("sl_pct=?"); values.append(float(sl_pct))
+        if fund_score is not None:
+            score = int(fund_score)
+            if not -2 <= score <= 2:
+                raise ValueError("fund_score 超出范围 [-2,2]")
+            updates.append("fund_score=?"); values.append(score)
+        if event_soon is not None:
+            updates.append("event_soon=?"); values.append(1 if event_soon else 0)
+        if earnings_date is not None:
+            updates.append("earnings_date=?"); values.append(str(earnings_date)[:10])
         if not updates:
             raise ValueError("no fields to update")
         values.append(symbol.upper())
@@ -959,15 +2325,36 @@ class TradingService:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="trading-hourly", daemon=True)
         self._thread.start()
+        # 实时对账线程：5 秒一次，与 15 分钟调度解耦，成交结束即刻落库
+        if getattr(self, "_reconcile_thread", None) is None:
+            self._reconcile_thread = threading.Thread(
+                target=self._reconcile_loop, name="reconcile-5s", daemon=True)
+            self._reconcile_thread.start()
 
     def _loop(self) -> None:
-        while not self._stop.wait(60):
+        """服务内调度：每 15 分钟整点跑一次（0/15/30/45 分），用 last_run 去重。"""
+        last_slot = None
+        while not self._stop.wait(30):
             now = datetime.now(timezone.utc)
-            if now.minute == 0:
-                try:
-                    self.run_once(execute=True)
-                except Exception:  # noqa: BLE001
-                    pass
+            if now.minute % 15 != 0:
+                continue
+            slot = now.strftime("%Y%m%d%H%M")
+            if slot == last_slot:
+                continue
+            last_slot = slot
+            try:
+                self.run_once(execute=True)
+            except Exception:  # noqa: BLE001
+                pass
 
     def stop(self) -> None:
         self._stop.set()
+
+
+def _ema_calc(values: list[float], period: int) -> float:
+    """模块级 EMA，避免与 ExtraMixin._ema 的签名冲突。"""
+    k = 2 / (period + 1)
+    out = values[0]
+    for v in values[1:]:
+        out = v * k + out * (1 - k)
+    return out
