@@ -1369,11 +1369,19 @@ class TradingService(ExtraMixin, SyncMixin):
                 (last_ts, limit))]
             marks = {r["symbol"]: r["perp_last"] for r in conn.execute(
                 "SELECT symbol, perp_last FROM snapshots WHERE ts = ?", (last_ts,))}
+            # 兜底：本次没有快照的标的取最近一次有效价，避免计划里出现 0.00
+            for r in conn.execute(
+                    "SELECT symbol, perp_last FROM snapshots WHERE perp_last IS NOT NULL"
+                    " AND symbol NOT IN (SELECT symbol FROM snapshots WHERE ts = ?)"
+                    " GROUP BY symbol HAVING ts = MAX(ts)", (last_ts,)):
+                marks.setdefault(r["symbol"], r["perp_last"])
         account = self.account()
         equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
         out = []
         for r in rows:
             entry = _num(marks.get(r["symbol"]), 0.0) or 0.0
+            if entry <= 0:
+                continue          # 没有可用价格就不给计划，免得出现 0.00 的假计划
             sl_pct = float(r.get("sl_pct") or SL_PCT)
             tp_pct = float(r.get("tp_pct") or TP_PCT)
             notional = min(equity * RISK_PER_TRADE_PCT / 100 / (sl_pct / 100), equity * POSITION_MULT)
