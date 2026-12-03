@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Binancetrade 后台</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0e11; --panel: #151a21; --elev: #1c222b; --line: #2b3139;
+        --ink: #eaecef; --muted: #848e9c; --faint: #5e6673; --accent: #fcd535;
+        --up: #0ecb81; --down: #f6465d; --warn: #f0b90b;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.5 -apple-system, "Segoe UI", Roboto, "PingFang SC", sans-serif; }
+      a { color: var(--accent); }
+      .wrap { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+      header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+      .brand { display: flex; align-items: baseline; gap: 10px; }
+      .brand b { letter-spacing: .18em; font-size: 12px; color: var(--accent); }
+      .brand h1 { font-size: 20px; margin: 0; }
+      .muted { color: var(--muted); } .faint { color: var(--faint); }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+      .card h2 { font-size: 14px; margin: 0 0 4px; }
+      .card p.hint { margin: 0 0 14px; color: var(--muted); font-size: 12px; }
+      .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+      .stat { background: var(--elev); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+      .stat .k { color: var(--faint); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; }
+      .stat .v { margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 16px; }
+      label { display: block; margin-bottom: 10px; }
+      label span { display: block; color: var(--muted); font-size: 11px; margin-bottom: 5px; }
+      input[type=text], input[type=password], input[type=number] {
+        width: 100%; height: 36px; border-radius: 8px; border: 1px solid var(--line);
+        background: var(--elev); color: var(--ink); padding: 0 10px; font-family: ui-monospace, monospace;
+      }
+      input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+      .row { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+      button { height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line);
+        background: var(--elev); color: var(--ink); cursor: pointer; font-size: 12px; }
+      button:hover { border-color: #3d444d; } button:disabled { opacity: .45; cursor: not-allowed; }
+      button.primary { background: var(--accent); color: #0b0e11; border-color: transparent; font-weight: 600; }
+      button.danger { background: #2a1216; color: var(--down); border-color: #5c2029; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+      .banner { border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; font-size: 12px; }
+      .banner.warn { background: rgba(240,185,11,.1); border: 1px solid rgba(240,185,11,.35); color: var(--warn); }
+      .banner.err { background: rgba(246,70,93,.1); border: 1px solid rgba(246,70,93,.35); color: var(--down); }
+      .banner.ok { background: rgba(14,203,129,.1); border: 1px solid rgba(14,203,129,.35); color: var(--up); }
+      table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+      th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+      th { color: var(--faint); font-size: 10px; text-transform: uppercase; }
+      td.mono, .mono { font-family: ui-monospace, monospace; }
+      .hidden { display: none !important; }
+      .login { max-width: 360px; margin: 12vh auto 0; }
+      .login h1 { font-size: 22px; margin: 0 0 6px; }
+      pre.token { background: #0d1117; border: 1px solid var(--line); padding: 10px; border-radius: 8px; overflow: auto; }
+      .switch { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+      .switch input { height: 16px; width: 16px; }
+      .toast { position: fixed; right: 16px; bottom: 16px; max-width: 420px; z-index: 10; }
+      .user-row { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 6px 0; border-bottom: 1px solid var(--line); font-family: ui-monospace, monospace; }
+      .user-row button { height: 26px; padding: 0 8px; font-size: 11px; color: var(--down); }
+      .google-btn { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%;
+        height: 40px; font-size: 13px; }
+      .gicon { width: 17px; height: 17px; flex: 0 0 auto; }
+      .login-divider { display: flex; align-items: center; gap: 8px; color: var(--faint);
+        font-size: 10.5px; margin: 14px 0 8px; }
+      .login-divider::before, .login-divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+      .admin-tag { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px;
+        background: rgba(252,213,53,.12); color: var(--accent); font-family: -apple-system, sans-serif;
+        font-size: 9.5px; line-height: 16px; vertical-align: middle; }
+      .user-row .role-btn { color: var(--muted); }
+      .admin-layout { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 18px; align-items: start; }
+      .menu { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 4px;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px; }
+      .menu button { width: 100%; height: 36px; padding: 0 12px; text-align: left; background: transparent;
+        border: 1px solid transparent; color: var(--muted); }
+      .menu button:hover { background: var(--elev); color: var(--ink); }
+      .menu button.active { background: rgba(252,213,53,.1); border-color: rgba(252,213,53,.3);
+        color: var(--accent); font-weight: 600; }
+      .section { display: none; }
+      .section.active { display: block; }
+      @media (max-width: 720px) {
+        .admin-layout { grid-template-columns: 1fr; }
+        .menu { position: static; flex-direction: row; overflow-x: auto; padding: 6px; }
+        .menu button { width: auto; white-space: nowrap; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <section id="loginView" class="login hidden">
+        <div class="card">
+          <div class="brand"><b>BINANCETRADE</b><h1>管理后台</h1></div>
+          <p class="hint">优先使用被授予后台权限的 Google 账号登录；管理员密码作为备用。</p>
+          <div id="loginError" class="banner err hidden"></div>
+          <button type="button" id="adminGoogleBtn" class="primary google-btn hidden">
+            <svg class="gicon" viewBox="0 0 48 48" aria-hidden="true">
+              <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+              <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+              <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+              <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+            </svg>
+            使用 Google 账号登录
+          </button>
+          <div id="adminGoogleFlow" class="hidden" style="margin-top:12px">
+            <p class="hint" style="margin-bottom:8px">在打开的 Google 页面输入下面的授权码。</p>
+            <div class="mono" id="adminGoogleCode" style="font-size:20px;letter-spacing:.16em;color:var(--accent);padding:8px 0"></div>
+            <a id="adminGoogleLink" href="https://www.google.com/device" target="_blank" rel="noreferrer noopener">打开 Google 授权页</a>
+            <p class="faint" id="adminGoogleState" style="font-size:10.5px">等待授权…</p>
+          </div>
+          <div class="login-divider">或使用管理员密码</div>
+          <label><span>账号</span><input id="username" type="text" autocomplete="username" value="admin" /></label>
+          <label><span>密码</span><input id="password" type="password" autocomplete="current-password" /></label>
+          <div class="actions"><button class="primary" id="loginBtn">登录</button></div>
+        </div>
+        <p class="faint">管理后台与面板令牌分离；请仅在内网/HTTPS 下使用。</p>
+      </section>
+
+      <section id="appView" class="hidden">
+        <header>
+          <div class="brand"><b>BINANCETRADE</b><h1>管理后台</h1></div>
+          <div class="actions">
+            <span id="who" class="muted"></span>
+            <button id="refreshBtn">刷新</button>
+            <button id="logoutBtn">退出</button>
+          </div>
+        </header>
+        <div id="passwordBanner" class="banner warn hidden">当前仍是默认密码 admin，请到「安全」修改。</div>
+        <div id="globalMsg" class="banner hidden"></div>
+
+        <div class="admin-layout">
+          <aside class="menu" id="adminMenu">
+            <button type="button" data-section="overview" class="active">概览</button>
+            <button type="button" data-section="paper">模拟盘</button>
+            <button type="button" data-section="google">Google 登录</button>
+            <button type="button" data-section="security">安全</button>
+            <button type="button" data-section="audit">审计日志</button>
+          </aside>
+          <main class="sections" id="adminSections">
+
+        <div class="card section" data-section="overview">
+          <h2>概览</h2>
+          <p class="hint" id="envPath">—</p>
+          <div class="grid" id="overviewStats"></div>
+        </div>
+
+        <div class="card section" data-section="paper">
+          <h2>模拟盘配置</h2>
+          <p class="hint">保存后会重置模拟盘账户（清空成交/权益并从当前标记价重新锚定）。</p>
+          <label><span>标的（合约名，逗号分隔）</span><input id="paperSymbols" type="text" /></label>
+          <div class="row">
+            <label><span>本金 USDT</span><input id="paperCapital" type="number" step="100" /></label>
+            <label><span>杠杆</span><input id="paperLeverage" type="number" step="0.1" /></label>
+            <label><span>网格间距 bp</span><input id="paperSpacing" type="number" step="0.5" /></label>
+            <label><span>层数</span><input id="paperLevels" type="number" step="1" /></label>
+            <label><span>止损回撤 %</span><input id="paperStop" type="number" step="0.5" /></label>
+          </div>
+          <div class="actions">
+            <button class="primary" id="savePaperBtn">保存并重置</button>
+            <button id="paperStartBtn">启动</button>
+            <button id="paperStopBtn">停止</button>
+            <button id="paperResetBtn">仅重置</button>
+          </div>
+        </div>
+
+        <div class="card section" data-section="google">
+          <h2>Google 登录</h2>
+          <p class="hint">
+            采用 Google OAuth Device Flow（当前面板为 HTTP，标准回调需要 HTTPS）。在 Google Cloud Console
+            创建 OAuth 客户端时选 <b>TVs and Limited Input devices</b>；未发布的应用需把允许账号加为 Test users。
+          </p>
+          <div id="googleStatus" class="banner hidden"></div>
+          <div class="row">
+            <label><span>TV Client ID（设备流用）</span><input id="googleClientId" type="text" autocomplete="off" /></label>
+            <label><span>TV Client Secret（留空不改）</span><input id="googleClientSecret" type="password" autocomplete="new-password" /></label>
+          </div>
+          <div class="row">
+            <label><span>Web Client ID（账号选择页用）</span><input id="googleWebClientId" type="text" autocomplete="off" /></label>
+            <label><span>Web Client Secret（留空不改）</span><input id="googleWebClientSecret" type="password" autocomplete="new-password" /></label>
+          </div>
+          <p class="faint" style="font-size:10.5px;margin:-2px 0 10px">
+            Web 客户端 redirect URI：<span class="mono" id="googleRedirectUri">—</span>
+          </p>
+          <div class="switch" style="margin:6px 0 12px"><input id="googleEnabled" type="checkbox" /><label for="googleEnabled" style="margin:0">启用 Google 登录</label></div>
+          <div class="actions"><button class="primary" id="saveGoogleBtn">保存 Google 配置</button></div>
+          <hr style="border:none;border-top:1px solid var(--line);margin:16px 0" />
+          <p class="hint">允许登录的 Google 账号（精确邮箱，不区分大小写）。</p>
+          <div class="row" style="grid-template-columns:1fr auto">
+            <label><span>新增邮箱</span><input id="googleNewEmail" type="text" placeholder="you@gmail.com" autocomplete="off" /></label>
+            <div class="actions" style="align-items:end"><button class="primary" id="addGoogleUserBtn">添加</button></div>
+          </div>
+          <label class="switch" style="margin:0 0 12px"><input id="googleNewAdmin" type="checkbox" /><span style="margin:0">同时允许登录管理后台</span></label>
+          <div id="googleUsers"></div>
+        </div>
+
+        <div class="card section" data-section="security">
+          <h2>安全</h2>
+          <p class="hint">面板令牌用于浏览器/APK；轮换后需要重新登录面板并重打包 APK。</p>
+          <div class="actions">
+            <button id="rotateTokenBtn">轮换面板令牌</button>
+          </div>
+          <pre id="newToken" class="token hidden"></pre>
+          <hr style="border:none;border-top:1px solid var(--line);margin:16px 0" />
+          <div class="row">
+            <label><span>当前密码</span><input id="currentPassword" type="password" autocomplete="current-password" /></label>
+            <label><span>新密码（至少 5 位，不能是 admin）</span><input id="newPassword" type="password" autocomplete="new-password" /></label>
+          </div>
+          <div class="actions"><button class="primary" id="passwordBtn">修改密码</button></div>
+        </div>
+
+        <div class="card section" data-section="audit">
+          <h2>审计日志</h2>
+          <div style="max-height:520px;overflow:auto">
+            <table><thead><tr><th>时间</th><th>动作</th><th>详情</th></tr></thead><tbody id="auditRows"></tbody></table>
+          </div>
+        </div>
+
+          </main>
+        </div>
+      </section>
+    </div>
+    <div id="toast" class="toast"></div>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const state = { overview: null, google: null, webEnabled: false };
+      const toast = (text, tone = 'ok') => {
+        const el = document.createElement('div');
+        el.className = 'banner ' + tone;
+        el.textContent = text;
+        $('toast').appendChild(el);
+        setTimeout(() => el.remove(), 5000);
+      };
+      const api = async (path, options = {}) => {
+        const response = await fetch(path, {
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          ...options,
+        });
+        let data = {};
+        try { data = await response.json(); } catch (_) {}
+        if (!response.ok) throw new Error(data.detail || ('HTTP ' + response.status));
+        return data;
+      };
+      const showLogin = () => { $('loginView').classList.remove('hidden'); $('appView').classList.add('hidden'); };
+      const showApp = () => { $('loginView').classList.add('hidden'); $('appView').classList.remove('hidden'); };
+
+      let adminFlow = null;
+      let adminFlowTimer = 0;
+
+      const setLoginError = (message) => {
+        if (!message) { $('loginError').classList.add('hidden'); return; }
+        $('loginError').textContent = message;
+        $('loginError').classList.remove('hidden');
+      };
+
+      const pollAdminGoogle = async () => {
+        if (!adminFlow) return;
+        try {
+          const result = await api('/api/admin/google/poll', {
+            method: 'POST', body: JSON.stringify({ flow_id: adminFlow.flow_id }),
+          });
+          if (result.status === 'ok') {
+            adminFlow = null;
+            $('adminGoogleFlow').classList.add('hidden');
+            setLoginError('');
+            await boot();
+            toast('已使用 Google 登录：' + result.email);
+            return;
+          }
+          if (result.status === 'pending') {
+            adminFlowTimer = window.setTimeout(pollAdminGoogle, Math.max(5, result.interval || adminFlow.interval) * 1000);
+            return;
+          }
+          adminFlow = null;
+          $('adminGoogleFlow').classList.add('hidden');
+          setLoginError(result.error || 'Google 登录失败');
+        } catch (err) {
+          adminFlow = null;
+          $('adminGoogleFlow').classList.add('hidden');
+          setLoginError(err.message);
+        }
+      };
+
+      const startAdminGoogle = async () => {
+        setLoginError('');
+        if (state.webEnabled) {
+          window.location.href = '/api/admin/google/web/start?next=/admin';
+          return;
+        }
+        try {
+          const started = await api('/api/admin/google/start', { method: 'POST' });
+          adminFlow = started;
+          $('adminGoogleCode').textContent = started.user_code;
+          $('adminGoogleLink').href = started.verification_url;
+          $('adminGoogleState').textContent = '等待 Google 授权…';
+          $('adminGoogleFlow').classList.remove('hidden');
+          window.open(started.verification_url, '_blank', 'noopener,noreferrer');
+          window.clearTimeout(adminFlowTimer);
+          adminFlowTimer = window.setTimeout(pollAdminGoogle, Math.max(5, started.interval) * 1000);
+        } catch (err) {
+          setLoginError(err.message);
+        }
+      };
+
+      const initAdminGoogle = async () => {
+        try {
+          const providers = await api('/api/auth/providers');
+          if (!providers.google || !providers.google.enabled) return;
+          state.webEnabled = !!providers.google.web_enabled;
+          $('adminGoogleBtn').classList.remove('hidden');
+          if (!providers.google.admin_users) {
+            $('adminGoogleBtn').title = '还没有被授予后台权限的 Google 账号，请先用管理员密码登录并添加';
+          }
+        } catch (_) { /* password login still works */ }
+      };
+
+      const login = async () => {
+        try {
+          const result = await api('/api/admin/login', {
+            method: 'POST',
+            body: JSON.stringify({ username: $('username').value, password: $('password').value }),
+          });
+          $('loginError').classList.add('hidden');
+          await boot();
+          if (result.default_password) toast('已登录；请尽快修改默认密码', 'warn');
+          else toast('已登录');
+        } catch (err) {
+          $('loginError').textContent = err.message;
+          $('loginError').classList.remove('hidden');
+        }
+      };
+
+      const renderOverview = (data) => {
+        state.overview = data;
+        $('envPath').textContent = '部署 .env：' + data.env_path + ' · 面板令牌 ' + data.token_hint;
+        $('passwordBanner').classList.toggle('hidden', !data.default_password);
+        $('who').textContent = data.admin_username;
+        $('overviewStats').innerHTML = [
+          ['模拟盘状态', data.paper.status || '—'],
+          ['模拟盘权益', '$' + Number(data.paper.equity || 0).toFixed(2)],
+          ['标的数', (data.paper.symbols || []).length],
+        ].map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+
+        const paper = data.paper.config || {};
+        $('paperSymbols').value = (data.paper.symbols || []).join(', ');
+        $('paperCapital').value = paper.capital ?? '';
+        $('paperLeverage').value = paper.leverage ?? '';
+        $('paperSpacing').value = paper.spacing_bp ?? '';
+        $('paperLevels').value = paper.levels ?? '';
+        $('paperStop').value = paper.stop_dd_pct ?? '';
+
+        $('auditRows').innerHTML = (data.audit || []).map((row) =>
+          `<tr><td class="mono">${row.ts || ''}</td><td>${row.action || ''}</td><td>${(row.detail || '').replace(/</g, '&lt;')}</td></tr>`
+        ).join('') || '<tr><td colspan="3" class="faint">暂无记录</td></tr>';
+      };
+
+      const loadOverview = async () => {
+        try {
+          renderOverview(await api('/api/admin/overview'));
+        } catch (err) {
+          if (String(err.message).includes('登录')) showLogin();
+          else toast(err.message, 'err');
+        }
+      };
+
+      const SECTIONS = ['overview', 'paper', 'google', 'security', 'audit'];
+
+      const showSection = (name) => {
+        const target = SECTIONS.includes(name) ? name : 'overview';
+        document.querySelectorAll('#adminSections .section').forEach((section) => {
+          section.classList.toggle('active', section.dataset.section === target);
+        });
+        document.querySelectorAll('#adminMenu button').forEach((button) => {
+          button.classList.toggle('active', button.dataset.section === target);
+        });
+        const hash = '#/' + target;
+        if (location.hash !== hash) history.replaceState(null, '', hash);
+      };
+
+      const boot = async () => {
+        try {
+          const me = await api('/api/admin/me');
+          showApp();
+          $('who').textContent = me.username;
+          showSection(location.hash.replace(/^#\/?/, ''));
+          await loadOverview();
+          await loadGoogle();
+        } catch (_) { showLogin(); }
+      };
+
+      const renderGoogle = (data) => {
+        state.google = data;
+        $('googleEnabled').checked = !!data.enabled;
+        $('googleClientId').value = data.client_id || '';
+        $('googleWebClientId').value = data.web_client_id || '';
+        $('googleRedirectUri').textContent = data.redirect_uri || '—';
+        const badge = $('googleStatus');
+        badge.classList.remove('hidden');
+        badge.className = 'banner ' + (data.enabled ? 'ok' : 'warn');
+        badge.textContent = data.enabled
+          ? 'Google 登录已启用 · 允许 ' + data.users.length + ' 个账号' + (data.web_enabled ? ' · Web 账号选择页已配置' : ' · 仅设备流')
+          : data.configured
+            ? '已配置凭据但未启用；勾选后保存即可开启'
+            : '未配置 Client ID/Secret，Google 登录不可用';
+        const list = data.users || [];
+        $('googleUsers').innerHTML = list.length
+          ? list.map((user) => `<div class="user-row"><span>${user.email}${user.name ? ' · ' + user.name : ''}${user.is_admin ? '<b class="admin-tag">后台</b>' : ''}</span><span><button class="role-btn" data-role="${user.email}" data-admin="${user.is_admin ? '1' : '0'}">${user.is_admin ? '取消后台' : '设为后台'}</button><button data-email="${user.email}">移除</button></span></div>`).join('')
+          : '<p class="faint" style="font-size:11px;margin:6px 0">还没有允许账号。</p>';
+        [...document.querySelectorAll('#googleUsers button[data-email]')].forEach((button) => {
+          button.onclick = async () => {
+            if (!window.confirm('移除 ' + button.dataset.email + '？该账号的现有会话也会失效。')) return;
+            try {
+              await api('/api/admin/google/users?email=' + encodeURIComponent(button.dataset.email), { method: 'DELETE' });
+              toast('已移除 ' + button.dataset.email);
+              await loadGoogle();
+            } catch (err) { toast(err.message, 'err'); }
+          };
+        });
+        [...document.querySelectorAll('#googleUsers button[data-role]')].forEach((button) => {
+          button.onclick = async () => {
+            const makeAdmin = button.dataset.admin === '0';
+            try {
+              await api('/api/admin/google/users', {
+                method: 'PATCH',
+                body: JSON.stringify({ email: button.dataset.role, is_admin: makeAdmin }),
+              });
+              toast(makeAdmin ? '已授予后台权限' : '已取消后台权限');
+              await loadGoogle();
+            } catch (err) { toast(err.message, 'err'); }
+          };
+        });
+      };
+
+      const loadGoogle = async () => {
+        try {
+          renderGoogle(await api('/api/admin/google'));
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+
+      const saveGoogleConfig = async () => {
+        const payload = {
+          client_id: $('googleClientId').value.trim(),
+          enabled: $('googleEnabled').checked,
+        };
+        if ($('googleClientSecret').value.trim()) payload.client_secret = $('googleClientSecret').value.trim();
+        if ($('googleWebClientId').value.trim()) payload.web_client_id = $('googleWebClientId').value.trim();
+        if ($('googleWebClientSecret').value.trim()) payload.web_client_secret = $('googleWebClientSecret').value.trim();
+        try {
+          await api('/api/admin/google/config', { method: 'POST', body: JSON.stringify(payload) });
+          $('googleClientSecret').value = '';
+          $('googleWebClientSecret').value = '';
+          toast('Google 配置已保存');
+          await loadGoogle();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+
+      const addGoogleUser = async () => {
+        const email = $('googleNewEmail').value.trim();
+        if (!email) return;
+        try {
+          await api('/api/admin/google/users', {
+            method: 'POST',
+            body: JSON.stringify({ email, is_admin: $('googleNewAdmin').checked }),
+          });
+          $('googleNewEmail').value = '';
+          $('googleNewAdmin').checked = false;
+          toast('已添加 ' + email);
+          await loadGoogle();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+
+      const savePaper = async () => {
+        const payload = {
+          symbols: $('paperSymbols').value.split(',').map((s) => s.trim()).filter(Boolean),
+          capital: Number($('paperCapital').value),
+          leverage: Number($('paperLeverage').value),
+          spacing_bp: Number($('paperSpacing').value),
+          levels: Number($('paperLevels').value),
+          stop_dd_pct: Number($('paperStop').value),
+        };
+        try {
+          await api('/api/admin/paper', { method: 'POST', body: JSON.stringify(payload) });
+          toast('模拟盘配置已保存并重置');
+          await loadOverview();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+
+      const paperAction = async (action) => {
+        try {
+          await api('/api/admin/paper/action', { method: 'POST', body: JSON.stringify({ action }) });
+          toast('模拟盘：' + action);
+          await loadOverview();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+
+      const rotateToken = async () => {
+        if (!window.confirm('轮换后面板/浏览器/APK 的旧令牌立即失效，APK 需要重新打包。继续？')) return;
+        try {
+          const result = await api('/api/admin/token/rotate', { method: 'POST' });
+          const box = $('newToken');
+          box.textContent = '新令牌（只显示一次）：\n' + result.token;
+          box.classList.remove('hidden');
+          toast('令牌已轮换，请更新 APK 与浏览器登录', 'warn');
+          await loadOverview();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+
+      const changePassword = async () => {
+        try {
+          await api('/api/admin/password', {
+            method: 'POST',
+            body: JSON.stringify({ current_password: $('currentPassword').value, new_password: $('newPassword').value }),
+          });
+          $('currentPassword').value = ''; $('newPassword').value = '';
+          toast('密码已修改');
+          await loadOverview();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+
+      $('loginBtn').onclick = login;
+      $('adminGoogleBtn').onclick = startAdminGoogle;
+      $('password').onkeydown = (event) => { if (event.key === 'Enter') login(); };
+      $('logoutBtn').onclick = async () => { try { await api('/api/admin/logout', { method: 'POST' }); } catch (_) {} showLogin(); };
+      $('refreshBtn').onclick = loadOverview;
+      $('saveGoogleBtn').onclick = saveGoogleConfig;
+      $('addGoogleUserBtn').onclick = addGoogleUser;
+      $('savePaperBtn').onclick = savePaper;
+      $('paperStartBtn').onclick = () => paperAction('start');
+      $('paperStopBtn').onclick = () => paperAction('stop');
+      $('paperResetBtn').onclick = () => paperAction('reset');
+      $('rotateTokenBtn').onclick = rotateToken;
+      $('passwordBtn').onclick = changePassword;
+
+      document.querySelectorAll('#adminMenu button').forEach((button) => {
+        button.onclick = () => showSection(button.dataset.section);
+      });
+      window.addEventListener('hashchange', () => {
+        if (!$('appView').classList.contains('hidden')) {
+          showSection(location.hash.replace(/^#\/?/, ''));
+        }
+      });
+
+      const oauthError = new URLSearchParams(location.search).get('oauth_error');
+      if (oauthError) {
+        setLoginError(oauthError);
+        history.replaceState(null, '', location.pathname + location.hash);
+      }
+      initAdminGoogle();
+      boot();
+      setInterval(() => { if (!$('appView').classList.contains('hidden')) loadOverview(); }, 15000);
+    </script>
+  </body>
+</html>

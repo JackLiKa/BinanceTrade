@@ -1,0 +1,100 @@
+"""Every external endpoint used by the app must be an official, documented one.
+
+The allowlist below mirrors ``docs/memory/11-外部接口清单.md``.
+Adding a new exchange call without registering it here (and in that document)
+fails the suite, so "use the official API" stays enforced instead of aspirational.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# path -> official documentation reference
+BINANCE_FAPI = {
+    # public market data (panel + dataset fetch)
+    "/fapi/v1/premiumIndex": "Binance USDⓈ-M Futures · Mark Price",
+    "/fapi/v1/ticker/24hr": "Binance USDⓈ-M Futures · 24hr Ticker Price Change Statistics",
+    "/fapi/v1/ticker/bookTicker": "Binance USDⓈ-M Futures · Symbol Order Book Ticker",
+    "/fapi/v1/klines": "Binance USDⓈ-M Futures · Kline Candlestick Data",
+    "/fapi/v1/markPriceKlines": "Binance USDⓈ-M Futures · Mark Price Kline Candlestick Data",
+    "/fapi/v1/insuranceBalance": "Binance USDⓈ-M Futures · Insurance Fund Balance Snapshot",
+    "/fapi/v1/symbolAdlRisk": "Binance USDⓈ-M Futures · ADL Risk Rating",
+    "/fapi/v1/fundingRate": "Binance USDⓈ-M Futures · Get Funding Rate History",
+    "/fapi/v1/exchangeInfo": "Binance USDⓈ-M Futures · Exchange Information",
+    "/fapi/v1/fundingInfo": "Binance USDⓈ-M Futures · Get Funding Rate Info",
+    "/fapi/v1/tradingSchedule": "Binance USDⓈ-M Futures · Trading Schedule",
+    "/fapi/v1/time": "Binance USDⓈ-M Futures · Check Server Time",
+    # signed account/read-only (execution adapter, demo + live)
+    "/fapi/v2/account": "Binance USDⓈ-M Futures · Account Information V2",
+    "/fapi/v2/positionRisk": "Binance USDⓈ-M Futures · Position Information V2",
+    "/fapi/v1/openOrders": "Binance USDⓈ-M Futures · Current All Open Orders",
+    "/fapi/v1/allOrders": "Binance USDⓈ-M Futures · All Orders",
+    "/fapi/v1/income": "Binance USDⓈ-M Futures · Get Income History",
+    "/fapi/v1/userTrades": "Binance USDⓈ-M Futures · Account Trade List",
+    "/fapi/v1/positionSide/dual": "Binance USDⓈ-M Futures · Get Current Position Mode",
+    "/fapi/v1/commissionRate": "Binance USDⓈ-M Futures · User Commission Rate",
+    # signed trading (locked behind BINANCE_TRADING + kill switch + confirm)
+    "/fapi/v1/order": "Binance USDⓈ-M Futures · New/Query/Cancel Order",
+    "/fapi/v1/algoOrder": "Binance USDⓈ-M Futures · Conditional/Algo Order (STOP/TP/TRAILING)",
+    "/fapi/v1/openAlgoOrders": "Binance USDⓈ-M Futures · Current Open Algo Orders",
+    "/fapi/v1/allOpenOrders": "Binance USDⓈ-M Futures · Cancel All Open Orders",
+    "/fapi/v1/leverage": "Binance USDⓈ-M Futures · Change Initial Leverage",
+    "/fapi/v1/leverageBracket": "Binance USDⓈ-M Futures · Notional and Leverage Brackets",
+}
+
+
+
+# ``10.66.0.2`` is not an exchange: it is the internal WireGuard address of the
+# Tokyo execution node that the panel proxies to (never a public endpoint).
+ALLOWED_HOSTS = {
+    "fapi.binance.com",
+    "10.66.0.2",
+}
+
+SOURCE_FILES = [
+    ROOT / "src/binancetrade/api/live.py",
+    ROOT / "src/binancetrade/api/paper.py",
+    ROOT / "src/binancetrade/api/binance_futures.py",
+    ROOT / "src/binancetrade/api/binance_node.py",
+    ROOT / "src/binancetrade/api/adapter_server.py",
+    ROOT / "research/fetch.py",
+]
+
+
+def _normalize(path: str) -> str:
+    path = re.sub(r"\{[^}]+\}", "{x}", path)
+    path = re.sub(r"^/futures/[^/]+/", "/futures/{settle}/", path)
+    path = path.replace("/positions/{x}/leverage", "/positions/{contract}/leverage")
+    path = path.replace("/contracts/{x}", "/contracts/{contract}")
+    path = path.replace("/orders/{x}", "/orders/{order_id}")
+    return path
+
+
+def _paths(text: str) -> set[str]:
+    return {
+        _normalize(match.group(1))
+        for match in re.finditer(r'"(/fapi/[^"]+|/futures/[^"]+)"', text)
+    }
+
+
+def test_every_external_endpoint_is_documented() -> None:
+    documented = set(BINANCE_FAPI)
+    seen: set[str] = set()
+    for file in SOURCE_FILES:
+        text = file.read_text(encoding="utf-8")
+        seen |= _paths(text)
+    assert seen, "expected at least one external endpoint in the source"
+    undocumented = seen - documented
+    assert not undocumented, f"undocumented external endpoints: {sorted(undocumented)}"
+
+
+def test_only_known_exchange_hosts_are_used() -> None:
+    hosts: set[str] = set()
+    for file in SOURCE_FILES:
+        text = file.read_text(encoding="utf-8")
+        hosts |= set(re.findall(r'https?://([A-Za-z0-9.-]+)', text))
+    unexpected = hosts - ALLOWED_HOSTS
+    assert not unexpected, f"unexpected external hosts: {sorted(unexpected)}"

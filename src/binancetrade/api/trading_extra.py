@@ -1,0 +1,859 @@
+"""BinanceTrade 策略扩展：会话判定 / 华尔街见闻上下文 / 盘中趋势与资金费率。
+
+设计约束
+- 一切数据来自接口，不估算。
+- 新闻落库到 trading.db 的 news 表，90 天自动清理。
+- 上下文只做「方向偏好 + 否决 + 冲突跳过」，不改变原有仓位与止损规则。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import pathlib
+import re
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+WSCN_API = "https://api-one-wscn.awtmt.com"
+NEWS_TTL_DAYS = 90
+NEWS_CACHE_SECONDS = 300
+CONTEXT_CACHE_SECONDS = 300
+
+CHANNELS = ["us-stock-channel", "global-channel"]
+
+KEYWORDS = {
+    "NVDAUSDT": ["英伟达", "NVIDIA", "黄仁勋", "GPU"],
+    "TSMUSDT": ["台积电", "TSMC"],
+    "AMDUSDT": ["AMD", "超威", "苏姿丰"],
+    "MUUSDT": ["美光", "Micron"],
+    "MRVLUSDT": ["Marvell", "迈威尔"],
+    "ALABUSDT": ["Astera", "ALAB"],
+    "CRWVUSDT": ["CoreWeave", "算力租赁"],
+    "ETNUSDT": ["伊顿", "Eaton"],
+    "VRTUSDT": ["Vertiv", "维谛"],
+    "GEVUSDT": ["GE Vernova", "通用电气能源"],
+    "ORCLUSDT": ["甲骨文", "Oracle"],
+    "PLTRUSDT": ["Palantir"],
+    "COINUSDT": ["Coinbase"],
+    "MSTRUSDT": ["MicroStrategy", "Strategy", "比特币"],
+    "HOODUSDT": ["Robinhood", "罗宾汉"],
+    "SPCXUSDT": ["SpaceX", "星舰", "星链"],
+    "DELLUSDT": ["戴尔", "Dell"],
+    "SKHYUSDT": ["SK海力士", "SK hynix", "海力士"],
+}
+
+POS_WORDS = ["超预期", "上调", "中标", "回购", "新高", "获批", "涨价", "订单", "扩容", "增长", "交付", "合作"]
+NEG_WORDS = ["下调", "调查", "诉讼", "亏损", "减持", "延期", "召回", "暴跌", "裁员", "违约", "制裁", "起诉", "搁置", "停产"]
+EVENT_WORDS = ["财报", "业绩", "指引", "发布会", "听证", "国会", "反垄断", "出口管制", "禁售", "解禁", "股东大会"]
+
+FUNDAMENTALS: dict[str, dict[str, Any]] = {
+    "NVDAUSDT": {"score": 2, "event_soon": True, "note": "Q3 数据中心 1076 亿美元同比+110%；国会听证与出口管制在 72 小时内"},
+    "TSMUSDT": {"score": 2, "event_soon": False, "note": "毛利 66.4%、ROE 45.5%、2027 年 2nm 产能翻倍"},
+    "AMDUSDT": {"score": 1, "event_soon": False, "note": "数据中心收入+97%，与 OpenAI 签多年协议"},
+    "MUUSDT": {"score": 1, "event_soon": False, "note": "存储超级周期，但 2028 价格预期被下调"},
+    "MRVLUSDT": {"score": 0, "event_soon": False, "note": "定制芯片二线，指引略超预期"},
+    "ALABUSDT": {"score": 1, "event_soon": False, "note": "AI 互联芯片需求强，永续盘流动性差"},
+    "CRWVUSDT": {"score": -2, "event_soon": False, "note": "债务 469 亿、单季利息 8.46 亿、2027 到期 110 亿；租价两周跌 30-40%"},
+    "ETNUSDT": {"score": 1, "event_soon": False, "note": "电气订单+43%、数据中心订单+101%"},
+    "VRTUSDT": {"score": 1, "event_soon": False, "note": "2026 指引上调、有机订单翻倍"},
+    "GEVUSDT": {"score": 1, "event_soon": False, "note": "储备订单 1970 亿、槽位排到 2032"},
+    "ORCLUSDT": {"score": 0, "event_soon": False, "note": "RPO 集中度极高，3000 亿来自 OpenAI"},
+    "PLTRUSDT": {"score": 0, "event_soon": False, "note": "高估值软件"},
+    "COINUSDT": {"score": -1, "event_soon": True, "note": "币安合规问题发酵，监管关注度上升"},
+    "MSTRUSDT": {"score": -1, "event_soon": False, "note": "高杠杆持币，利率敏感"},
+    "HOODUSDT": {"score": 0, "event_soon": False, "note": "零售交易活跃度与加密行情相关"},
+    "SPCXUSDT": {"score": 1, "event_soon": False, "note": "叙事强、估值含高预期"},
+    "DELLUSDT": {"score": 0, "event_soon": False, "note": "直销有转嫁能力，内存涨价挤压毛利"},
+    "SKHYUSDT": {"score": 1, "event_soon": False, "note": "产能售罄至 2029，周期属性强"},
+}
+
+# ===== 新闻噪声过滤（参考 TradingWorkstation news_filter.py）=====
+NEWS_BLACKLIST = [
+    "彩票", "娱乐", "明星", "综艺", "电影票房", "体育", "赛果", "球队", "转会",
+    "天气", "气温", "台风路径", "交通事故", "招聘启事", "广告",
+]
+HIGH_WEIGHT = [
+    "央行", "降准", "加息", "降息", "CPI", "PPI", "PMI", "GDP", "通胀", "通缩",
+    "美联储", "联储", "利率", "国债", "收益率", "货币政策", "财政政策", "监管",
+    "重磅", "独家", "突发", "制裁", "关税", "贸易战", "出口管制", "反垄断",
+    "英伟达", "Nvidia", "台积电", "苹果", "特斯拉", "微软", "亚马逊", "谷歌",
+]
+MED_WEIGHT = [
+    "半导体", "芯片", "存储", "大模型", "AI", "人工智能", "算力", "数据中心",
+    "财报", "业绩", "指引", "订单", "回购", "减持", "增持", "评级", "目标价",
+    "CoreWeave", "AMD", "美光", "Vertiv", "Eaton", "GE Vernova", "Oracle", "Palantir",
+]
+LOW_WEIGHT = ["反弹", "回调", "震荡", "放量", "缩量", "开盘", "收盘", "涨跌"]
+
+SYNC_INTERVAL_SECONDS = 360   # 6 分钟，与参考项目一致
+SYNC_STATE = {"thread": None, "last": None, "error": None}
+
+# ===== 财报日历（Nasdaq 公开接口，免 Key）=====
+EARNINGS_URL = "https://api.nasdaq.com/api/calendar/earnings?date={date}"
+# 备源：Alpha Vantage（demo key 可跑，正式请换自己的免费 key）
+EARNINGS_AV_URL = ("https://www.alphavantage.co/query?function=EARNINGS_CALENDAR"
+                   "&horizon=3month&apikey={key}")
+EARNINGS_SYMBOLS = {
+    "NVDAUSDT": "NVDA", "TSMUSDT": "TSM", "AMDUSDT": "AMD", "MUUSDT": "MU",
+    "MRVLUSDT": "MRVL", "ALABUSDT": "ALAB", "CRWVUSDT": "CRWV", "ETNUSDT": "ETN",
+    "VRTUSDT": "VRT", "GEVUSDT": "GEV", "ORCLUSDT": "ORCL", "PLTRUSDT": "PLTR",
+    "COINUSDT": "COIN", "MSTRUSDT": "MSTR", "HOODUSDT": "HOOD", "DELLUSDT": "DELL",
+    "SPCXUSDT": "SPCX",
+}
+
+# 自动采纳规则：分数够高，或情绪极端（极端利好/利空）
+AUTO_ADOPT_SCORE = 8.0
+AUTO_ADOPT_ABS_SENTI = 3
+AUTO_ADOPT_MAX_PER_SCAN = 2
+
+# ===== 候选发现：公司词典（中文/英文名 → 美股代码）=====
+COMPANY_MAP = {
+    "英伟达": "NVDA", "NVIDIA": "NVDA", "台积电": "TSM", "TSMC": "TSM",
+    "AMD": "AMD", "超威半导体": "AMD", "美光": "MU", "Micron": "MU",
+    "Marvell": "MRVL", "迈威尔": "MRVL", "Astera": "ALAB",
+    "CoreWeave": "CRWV", "伊顿": "ETN", "Eaton": "ETN", "Vertiv": "VRT",
+    "GE Vernova": "GEV", "甲骨文": "ORCL", "Oracle": "ORCL",
+    "Palantir": "PLTR", "Coinbase": "COIN", "MicroStrategy": "MSTR",
+    "Robinhood": "HOOD", "SpaceX": "SPCX", "戴尔": "DELL", "Dell": "DELL",
+    "SK海力士": "SKHY", "海力士": "SKHY", "博通": "AVGO", "Broadcom": "AVGO",
+    "高通": "QCOM", "Qualcomm": "QCOM", "英特尔": "INTC", "Intel": "INTC",
+    "超微电脑": "SMCI", "Super Micro": "SMCI", "Arista": "ANET",
+    "Ciena": "CIEN", "相干": "COHR", "Coherent": "COHR", "康宁": "GLW",
+    "Lumentum": "LITE", "西部数据": "WDC", "希捷": "STX", "闪迪": "SNDK",
+    "德州仪器": "TXN", "应用材料": "AMAT", "泛林": "LRCX", "科磊": "KLAC",
+    "康明斯": "CMI", "卡特彼勒": "CAT", "西门子能源": "SMNEY",
+    "第一太阳能": "FSLR", "特斯拉": "TSLA", "Tesla": "TSLA",
+    "苹果": "AAPL", "Apple": "AAPL", "微软": "MSFT", "Microsoft": "MSFT",
+    "亚马逊": "AMZN", "Amazon": "AMZN", "谷歌": "GOOGL", "Alphabet": "GOOGL",
+    "Meta": "META", "奈飞": "NFLX", "Netflix": "NFLX",
+    "阿斯麦": "ASML", "ASML": "ASML", "Arm": "ARM", "美超微": "SMCI",
+}
+
+# 政策/主题 → 受益或受损方向（用于给候选打方向标签）
+THEME_RULES = [
+    (["出口管制", "禁售", "制裁"], -1, "政策收紧"),
+    (["关税", "加征"], -1, "贸易摩擦"),
+    (["降息", "宽松", "刺激"], 1, "流动性宽松"),
+    (["加息", "紧缩", "通胀超预期"], -1, "流动性收紧"),
+    (["算力紧缺", "涨价", "供不应求", "订单", "扩产"], 1, "需求扩张"),
+    (["产能过剩", "库存", "降价", "退订"], -1, "供给过剩"),
+]
+
+_NEWS_MEMORY: dict[str, Any] = {"ts": 0.0, "items": []}
+_CONTEXT_MEMORY: dict[str, Any] = {"ts": 0.0, "cards": {}}
+
+
+def us_market_open(now: datetime | None = None) -> bool:
+    now = now or datetime.now(timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        et = now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: BLE001
+        et = now.astimezone(timezone.utc)
+    if et.weekday() >= 5:
+        return False
+    minutes = et.hour * 60 + et.minute
+    return 9 * 60 + 30 <= minutes < 16 * 60
+
+
+def session_mode(now: datetime | None = None) -> str:
+    return "intraday" if us_market_open(now) else "basis"
+
+
+def _http_json(url: str, timeout: float = 20.0) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "binancetrade-context/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def fetch_news(limit: int = 40) -> list[dict[str, Any]]:
+    now = time.time()
+    if now - _NEWS_MEMORY["ts"] < NEWS_CACHE_SECONDS and _NEWS_MEMORY["items"]:
+        return _NEWS_MEMORY["items"]
+    items: list[dict[str, Any]] = []
+    for channel in CHANNELS:
+        try:
+            data = _http_json(f"{WSCN_API}/apiv1/content/lives?channel={channel}&limit={limit}")
+        except Exception:  # noqa: BLE001
+            continue
+        for it in (data.get("data") or {}).get("items", []):
+            text = re.sub(r"<[^>]+>", "", it.get("content_text") or it.get("title") or "").strip()
+            if text:
+                items.append({"text": text, "ts": it.get("display_time") or now,
+                              "channel": channel, "kind": "live"})
+    try:
+        data = _http_json(
+            f"{WSCN_API}/apiv1/content/information-flow?channel=global&accept=article&limit={limit}"
+        )
+        for it in (data.get("data") or {}).get("items", []):
+            text = re.sub(r"<[^>]+>", "", it.get("content_short") or it.get("title") or "").strip()
+            if text:
+                items.append({"text": text, "ts": it.get("display_time") or now,
+                              "channel": "global", "kind": "article"})
+    except Exception:  # noqa: BLE001
+        pass
+    _NEWS_MEMORY["ts"] = now
+    _NEWS_MEMORY["items"] = items
+    return items
+
+
+def score_text(text: str) -> int:
+    pos = sum(1 for w in POS_WORDS if w in text)
+    neg = sum(1 for w in NEG_WORDS if w in text)
+    return max(-2, min(2, pos - neg))
+
+
+def _weight_score(text: str) -> int:
+    score = 0
+    for word in HIGH_WEIGHT:
+        if word.lower() in text.lower():
+            score += 3
+    for word in MED_WEIGHT:
+        if word.lower() in text.lower():
+            score += 2
+    for word in LOW_WEIGHT:
+        if word.lower() in text.lower():
+            score += 1
+    return score
+
+
+def filter_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """黑名单一票否决 + 权重阈值（live 2 分 / article 1 分）。"""
+    kept = []
+    for it in items:
+        text = (it.get("text") or "").strip()
+        if not text:
+            continue
+        if any(bad in text for bad in NEWS_BLACKLIST):
+            continue
+        kind = it.get("kind") or "live"
+        threshold = 2 if kind == "live" else 1
+        score = _weight_score(text)
+        if score < threshold:
+            continue
+        it["importance"] = min(3, 1 + score // 3)
+        it["score"] = score
+        it["kind"] = kind
+        kept.append(it)
+    kept.sort(key=lambda x: (-(x.get("score") or 0), -(x.get("ts") or 0)))
+    return kept
+
+
+class ExtraMixin:
+    """由 TradingService 继承：会话、上下文、盘中策略。"""
+
+    # -- news storage ---------------------------------------------------
+    @staticmethod
+    def _news_ddl(conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS news (
+              id TEXT PRIMARY KEY, ts REAL NOT NULL, channel TEXT, title TEXT NOT NULL,
+              source TEXT DEFAULT '华尔街见闻', url TEXT, symbols TEXT, sentiment INTEGER DEFAULT 0,
+              kind TEXT DEFAULT 'live', importance INTEGER DEFAULT 0, tags TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_news_ts ON news(ts);
+            """
+        )
+        for stmt in (
+            "ALTER TABLE news ADD COLUMN kind TEXT DEFAULT 'live'",
+            "ALTER TABLE news ADD COLUMN importance INTEGER DEFAULT 0",
+            "ALTER TABLE news ADD COLUMN tags TEXT",
+        ):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
+
+    def save_news(self, items: list[dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        rows = []
+        for it in items:
+            text = (it.get("text") or "").strip()
+            if not text:
+                continue
+            nid = __import__("hashlib").sha256(
+                f"{text[:200]}|{int(it.get('ts') or 0) // 3600}".encode()
+            ).hexdigest()[:24]
+            symbols = [s for s, kws in KEYWORDS.items() if any(k.lower() in text.lower() for k in kws)]
+            tags = sorted({w for w in (HIGH_WEIGHT + MED_WEIGHT) if w.lower() in text.lower()})[:6]
+            rows.append((nid, float(it.get("ts") or time.time()), it.get("channel") or "",
+                         text[:1000], ",".join(symbols), score_text(text),
+                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags)))
+        with self._connect() as conn:
+            self._news_ddl(conn)
+            before = conn.total_changes
+            conn.executemany(
+                "INSERT OR IGNORE INTO news(id,ts,channel,title,symbols,sentiment,kind,importance,tags)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]) for r in rows],
+            )
+            inserted = conn.total_changes - before
+            conn.execute("DELETE FROM news WHERE ts < ?", (time.time() - NEWS_TTL_DAYS * 86400,))
+        return inserted
+
+    @staticmethod
+    def _av_key() -> str:
+        """读取 Alpha Vantage Key：环境变量 > var/av_key.txt > demo。"""
+        env = (os.environ.get("ALPHAVANTAGE_API_KEY") or os.environ.get("AV_API_KEY") or "").strip()
+        if env:
+            return env
+        for path in ("/home/ubuntu/binancetrade/var/av_key.txt", "var/av_key.txt"):
+            try:
+                val = pathlib.Path(path).read_text().strip()
+                if val:
+                    return val
+            except Exception:  # noqa: BLE001
+                continue
+        return "demo"
+
+    def _sync_earnings_av(self, key: str | None = None) -> dict:
+        """Alpha Vantage 备源：CSV 解析后写入 events。"""
+        rev = {v: k for k, v in EARNINGS_SYMBOLS.items()}
+        added = matched = 0
+        try:
+            req = urllib.request.Request(
+                EARNINGS_AV_URL.format(key=key or self._av_key()),
+                headers={"User-Agent": "binancetrade-earnings/1.0"},
+            )
+            raw = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            return {"source": "alphavantage", "error": str(exc)[:200], "added": 0}
+        lines = raw.strip().splitlines()
+        if len(lines) < 2 or "symbol" not in lines[0]:
+            return {"source": "alphavantage", "error": "unexpected csv", "added": 0}
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS events ("
+                " id INTEGER PRIMARY KEY, symbol TEXT, kind TEXT, title TEXT,"
+                " ts REAL NOT NULL, impact TEXT DEFAULT 'mid', created_at REAL DEFAULT 0);"
+            )
+            for line in lines[1:]:
+                parts = line.split(",")
+                if len(parts) < 7:
+                    continue
+                ticker = parts[0].strip().upper()
+                if ticker not in rev:
+                    continue
+                try:
+                    day = datetime.strptime(parts[2].strip(), "%Y-%m-%d")
+                except ValueError:
+                    continue
+                tod = parts[6].strip()
+                # Alpha Vantage 用 post-market / pre-market，Nasdaq 用 time-after-hours
+                hour = 21 if ("after" in tod or "post" in tod) else 12
+                ts = datetime(day.year, day.month, day.day, hour, 0, tzinfo=timezone.utc).timestamp()
+                symbol = rev[ticker]
+                if conn.execute(
+                    "SELECT 1 FROM events WHERE symbol=? AND kind=? "
+                    "AND date(ts,'unixepoch') = date(?, 'unixepoch')",
+                    (symbol, "财报", ts),
+                ).fetchone():
+                    continue
+                matched += 1
+                title = f"{ticker} 财报（{parts[2].strip()} {tod or '时间未定'}，预期 EPS {parts[4].strip() or '-'}）"
+                conn.execute(
+                    "INSERT INTO events(symbol,kind,title,ts,impact,created_at) VALUES(?,?,?,?,?,?)",
+                    (symbol, "财报", title[:200], ts, "high", time.time()),
+                )
+                added += 1
+        return {"source": "alphavantage", "matched": matched, "added": added, "ts": time.time()}
+
+# -- 财报日历 -------------------------------------------------------
+    def sync_earnings(self, days: int = 21) -> dict[str, Any]:
+        """从 Nasdaq 公开接口拉未来财报，写入 events 表（去重）。"""
+        from datetime import date as _date, timedelta as _td
+
+        rev = {v: k for k, v in EARNINGS_SYMBOLS.items()}
+        added, scanned, days_with_data = 0, 0, 0
+        today = datetime.now(timezone.utc).date()
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS events ("
+                " id INTEGER PRIMARY KEY, symbol TEXT, kind TEXT, title TEXT,"
+                " ts REAL NOT NULL, impact TEXT DEFAULT 'mid', created_at REAL DEFAULT 0);"
+            )
+            for i in range(days):
+                day = today + _td(days=i)
+                url = EARNINGS_URL.format(date=day.isoformat())
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    payload = json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
+                except Exception:  # noqa: BLE001
+                    continue
+                rows = (payload.get("data") or {}).get("rows") or []
+                if rows:
+                    days_with_data += 1
+                for row in rows:
+                    ticker = (row.get("symbol") or "").upper()
+                    if ticker not in rev:
+                        continue
+                    scanned += 1
+                    when = row.get("time") or ""
+                    hour = 21 if "after" in when else 12
+                    ts = datetime(day.year, day.month, day.day, hour, 0, tzinfo=timezone.utc).timestamp()
+                    symbol = rev[ticker]
+                    # 按「标的 + 类型 + 日期」去重，避免盘前/盘后时间差导致重复
+                    exists = conn.execute(
+                        "SELECT 1 FROM events WHERE symbol=? AND kind=? "
+                        "AND date(ts,'unixepoch') = date(?, 'unixepoch')",
+                        (symbol, "财报", ts),
+                    ).fetchone()
+                    if exists:
+                        continue
+                    eps = row.get("epsForecast") or "-"
+                    title = f"{ticker} 财报（{day.isoformat()} {when or '时间未定'}，预期 EPS {eps}）"
+                    conn.execute(
+                        "INSERT INTO events(symbol,kind,title,ts,impact,created_at) VALUES(?,?,?,?,?,?)",
+                        (symbol, "财报", title[:200], ts, "high", time.time()),
+                    )
+                    added += 1
+        result = {"source": "nasdaq", "days": days, "days_with_data": days_with_data,
+                  "matched": scanned, "added": added, "ts": time.time()}
+        if scanned == 0:
+            fb = self._sync_earnings_av()
+            result["fallback"] = fb
+            result["matched"] = fb.get("matched", 0)
+            result["added"] = fb.get("added", 0)
+        return result
+
+    def earnings_view(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS events ("
+                " id INTEGER PRIMARY KEY, symbol TEXT, kind TEXT, title TEXT,"
+                " ts REAL NOT NULL, impact TEXT DEFAULT 'mid', created_at REAL DEFAULT 0);"
+            )
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM events WHERE kind='财报' AND ts >= ? ORDER BY ts LIMIT ?",
+                (time.time() - 86400, limit),
+            )]
+
+# -- 候选发现 -------------------------------------------------------
+    def _cand_ddl(self, conn) -> None:
+        conn.executescript(
+            "CREATE TABLE IF NOT EXISTS candidates ("
+            " ticker TEXT PRIMARY KEY, symbol TEXT, name TEXT, sector TEXT,"
+            " side TEXT, score REAL, mentions INTEGER, reason TEXT,"
+            " status TEXT DEFAULT 'proposed', created_at REAL, updated_at REAL);"
+        )
+
+    def scan_candidates(self, limit_news: int = 60) -> dict:
+        """从重要新闻中提取新标的，写入 candidates（proposed）。"""
+        news = self.news_recent(limit_news)
+        existing = {r["symbol"] for r in self.symbols()}
+        existing_tickers = {s.replace("USDT", "") for s in existing}
+        found: dict[str, dict] = {}
+
+        for item in news:
+            imp = int(item.get("importance") or 0)
+            if imp < 2:
+                continue
+            text = str(item.get("title") or "")
+            senti = int(item.get("sentiment") or 0)
+            for name, ticker in COMPANY_MAP.items():
+                if name.lower() not in text.lower():
+                    continue
+                if ticker in existing_tickers:
+                    continue
+                rec = found.setdefault(ticker, {"ticker": ticker, "name": name, "mentions": 0,
+                                                "sentiment": 0, "theme": "", "headlines": []})
+                rec["mentions"] += 1
+                rec["sentiment"] += senti
+                if len(rec["headlines"]) < 2:
+                    rec["headlines"].append(text[:80])
+                for words, direction, label in THEME_RULES:
+                    if any(w in text for w in words):
+                        rec["theme"] = f"{label}({'+' if direction > 0 else '-'})"
+                        rec["direction"] = direction
+                        break
+
+        # 只在币安有对应永续合约的才纳入
+        try:
+            info = self._gw("GET", "/fapi/v1/exchangeInfo", signed=False)
+            tradable = {s["symbol"] for s in info.get("symbols", []) if s.get("status") == "TRADING"}
+        except Exception:  # noqa: BLE001
+            tradable = set()
+
+        added = 0
+        with self._connect() as conn:
+            self._cand_ddl(conn)
+            for ticker, rec in found.items():
+                symbol = ticker + "USDT"
+                if tradable and symbol not in tradable:
+                    continue
+                direction = rec.get("direction", 0)
+                if rec.get("direction", 0) != 0:
+                    side = "LONG" if rec["direction"] > 0 else "SHORT"
+                elif rec["sentiment"] > 0:
+                    side = "LONG"
+                elif rec["sentiment"] < 0:
+                    side = "SHORT"
+                else:
+                    side = "WATCH"   # 方向不明，先观察
+                score = rec["mentions"] * 2 + abs(rec["sentiment"]) + (1 if rec.get("theme") else 0)
+                reason = "；".join(filter(None, [
+                    f"新闻提及 {rec['mentions']} 次",
+                    f"情绪 {rec['sentiment']:+d}",
+                    rec.get("theme") or "",
+                    (rec["headlines"][0] if rec["headlines"] else ""),
+                ]))
+                cur = conn.execute(
+                    "INSERT INTO candidates(ticker,symbol,name,sector,side,score,mentions,reason,"
+                    "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?,?)"
+                    " ON CONFLICT(ticker) DO UPDATE SET score=excluded.score, side=excluded.side,"
+                    " mentions=excluded.mentions, reason=excluded.reason, updated_at=excluded.updated_at"
+                    " WHERE candidates.status='proposed'",
+                    (ticker, symbol, rec["name"], "待分类", side, float(score), rec["mentions"],
+                     reason[:400], time.time(), time.time()),
+                )
+                added += cur.rowcount
+        auto = self._auto_adopt_candidates()
+        return {"news_scanned": len(news), "matched": len(found), "upserted": added,
+                "auto_adopted": auto}
+
+    def _auto_adopt_candidates(self) -> list[dict]:
+        """分数够高或情绪极端时自动进池；每次最多 AUTO_ADOPT_MAX_PER_SCAN 个。"""
+        adopted: list[dict] = []
+        with self._connect() as conn:
+            self._cand_ddl(conn)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM candidates WHERE status='proposed' ORDER BY score DESC"
+            )]
+            for row in rows:
+                if len(adopted) >= AUTO_ADOPT_MAX_PER_SCAN:
+                    break
+                side = row["side"]
+                if side not in ("LONG", "SHORT"):
+                    continue
+                reason_text = row["reason"] or ""
+                extreme = False
+                for token in ("情绪 +3", "情绪 -3", "情绪 +4", "情绪 -4", "情绪 +5", "情绪 -5"):
+                    if token in reason_text:
+                        extreme = True
+                        break
+                if float(row["score"] or 0) < AUTO_ADOPT_SCORE and not extreme:
+                    continue
+                bias = 1 if side == "LONG" else -1
+                conn.execute(
+                    "INSERT INTO symbols(symbol,sector,bias,enabled,note) VALUES(?,?,?,1,?)"
+                    " ON CONFLICT(symbol) DO UPDATE SET bias=excluded.bias, enabled=1,"
+                    " note=CASE WHEN note IS NULL OR note='' THEN excluded.note ELSE note END",
+                    (row["symbol"], "新闻驱动", bias, f"自动采纳：{reason_text[:120]}"),
+                )
+                conn.execute(
+                    "UPDATE candidates SET status='adopted', updated_at=?,"
+                    " reason = reason || '｜自动采纳' WHERE ticker=?",
+                    (time.time(), row["ticker"]),
+                )
+                adopted.append({"symbol": row["symbol"], "bias": bias, "score": row["score"]})
+        return adopted
+
+    def candidates_view(self, status: str = "proposed", limit: int = 50) -> list[dict]:
+        with self._connect() as conn:
+            self._cand_ddl(conn)
+            if status == "all":
+                rows = conn.execute(
+                    "SELECT * FROM candidates ORDER BY score DESC LIMIT ?", (limit,)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM candidates WHERE status=? ORDER BY score DESC LIMIT ?",
+                    (status, limit)).fetchall()
+            return [dict(r) for r in rows]
+
+    def adopt_candidate(self, symbol: str, sector: str = "自选", bias: int | None = None) -> dict:
+        """把候选写进 symbols 并启用；bias 不传则按候选方向。"""
+        symbol = symbol.upper()
+        with self._connect() as conn:
+            self._cand_ddl(conn)
+            row = conn.execute("SELECT * FROM candidates WHERE symbol=?", (symbol,)).fetchone()
+            if not row:
+                raise ValueError("候选不存在")
+            side = row["side"]
+            b = int(bias) if bias is not None else (1 if side == "LONG" else -1)
+            conn.execute(
+                "INSERT INTO symbols(symbol,sector,bias,enabled) VALUES(?,?,?,1)"
+                " ON CONFLICT(symbol) DO UPDATE SET sector=excluded.sector, bias=excluded.bias, enabled=1",
+                (symbol, sector, b),
+            )
+            conn.execute("UPDATE candidates SET status='adopted', updated_at=? WHERE symbol=?",
+                         (time.time(), symbol))
+        return {"symbol": symbol, "bias": b, "sector": sector, "status": "adopted"}
+
+    def reject_candidate(self, symbol: str) -> dict:
+        symbol = symbol.upper()
+        with self._connect() as conn:
+            self._cand_ddl(conn)
+            conn.execute("UPDATE candidates SET status='rejected', updated_at=? WHERE symbol=?",
+                         (time.time(), symbol))
+        return {"symbol": symbol, "status": "rejected"}
+
+    def news_sync(self) -> dict[str, Any]:
+        """定时同步入口：抓取 → 过滤 → 结构化入库，返回统计。"""
+        try:
+            raw = fetch_news()
+            kept = filter_items(raw)
+            inserted = self.save_news(kept)
+            result = {"fetched": len(raw), "kept": len(kept), "inserted": inserted,
+                      "ts": time.time(), "error": None}
+        except Exception as exc:  # noqa: BLE001
+            result = {"fetched": 0, "kept": 0, "inserted": 0, "ts": time.time(),
+                      "error": str(exc)[:200]}
+        SYNC_STATE["last"] = result
+        SYNC_STATE["error"] = result.get("error")
+        return result
+
+    def start_news_sync(self) -> None:
+        """后台线程：启动即补抓一次，之后每 6 分钟同步。"""
+        if SYNC_STATE.get("thread"):
+            return
+
+        def loop() -> None:
+            time.sleep(5)
+            try:
+                self.sync_earnings()
+            except Exception:  # noqa: BLE001
+                pass
+            last_earnings = time.time()
+            while True:
+                self.news_sync()
+                if time.time() - globals().get("_LAST_PRUNE", 0) > 24 * 3600:
+                    try:
+                        self.prune_data()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    globals()["_LAST_PRUNE"] = time.time()
+                if time.time() - globals().get("_LAST_SYMCHECK", 0) > 6 * 3600:
+                    try:
+                        self.validate_symbols()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    globals()["_LAST_SYMCHECK"] = time.time()
+                if time.time() - globals().get("_LAST_SHADOW", 0) > 300:
+                    try:
+                        self.record_signal_outcomes()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    globals()["_LAST_SHADOW"] = time.time()
+                if time.time() - globals().get("_LAST_CAND_SCAN", 0) > 3600:
+                    try:
+                        self.scan_candidates()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    globals()["_LAST_CAND_SCAN"] = time.time()
+                if time.time() - last_earnings > 6 * 3600:
+                    try:
+                        self.sync_earnings()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    last_earnings = time.time()
+                time.sleep(SYNC_INTERVAL_SECONDS)
+
+        thread = __import__("threading").Thread(target=loop, name="news-sync", daemon=True)
+        SYNC_STATE["thread"] = thread
+        thread.start()
+
+    def news_recent(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            self._news_ddl(conn)
+            return [dict(r) for r in conn.execute(
+                "SELECT id,ts,channel,kind,title,symbols,sentiment,importance,tags"
+                " FROM news ORDER BY ts DESC LIMIT ?", (limit,)
+            )]
+
+    def news_stats(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            self._news_ddl(conn)
+            total = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+            oldest = conn.execute("SELECT MIN(ts) FROM news").fetchone()[0]
+        fmt = lambda v: datetime.fromtimestamp(v, tz=timezone.utc).strftime("%Y-%m-%d %H:%M") if v else None  # noqa: E731
+        return {"total": total, "oldest": fmt(oldest), "ttl_days": NEWS_TTL_DAYS}
+
+    # -- context --------------------------------------------------------
+    def context_cards(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.time()
+        if not refresh and now - _CONTEXT_MEMORY["ts"] < CONTEXT_CACHE_SECONDS and _CONTEXT_MEMORY["cards"]:
+            return {"generated_at": _CONTEXT_MEMORY["ts"], "cards": _CONTEXT_MEMORY["cards"],
+                    "news": self.news_stats()}
+        raw_items = fetch_news()
+        items = filter_items(raw_items)
+        self.save_news(items)
+        cards: dict[str, Any] = {}
+        for symbol, kws in KEYWORDS.items():
+            hits = [it["text"] for it in items if any(k.lower() in it["text"].lower() for k in kws)]
+            senti = max(-3, min(3, sum(score_text(h) for h in hits)))
+            event_flags = sorted({w for h in hits for w in EVENT_WORDS if w in h})
+            upcoming = self._upcoming_events(symbol)
+            if upcoming:
+                event_flags = sorted(set(event_flags) | {e["kind"] for e in upcoming})
+            base = self._symbol_fundamentals().get(symbol) or FUNDAMENTALS.get(symbol, {})
+            f_score = int(base.get("fund_score", base.get("score", 0)) or 0)
+            high_impact = any(e.get("impact") == "high" for e in upcoming) if upcoming else False
+            soon = bool(base.get("event_soon")) or bool(upcoming)
+            e_score = -2 if (soon and (event_flags or high_impact)) else (0 if not soon else -1)
+            n_score = 1 if senti >= 2 else (-1 if senti <= -2 else 0)
+            total = f_score + e_score + n_score
+            bias = -1 if total <= -2 else (1 if total >= 2 else 0)
+            cards[symbol] = {
+                "fundamental": f_score, "event": e_score, "news": n_score, "total": total,
+                "bias": bias, "veto": e_score <= -2, "news_hits": len(hits),
+                "event_flags": event_flags, "headline": hits[0][:90] if hits else "",
+                "note": base.get("note", ""),
+            }
+        _CONTEXT_MEMORY["ts"] = now
+        _CONTEXT_MEMORY["cards"] = cards
+        return {"generated_at": now, "cards": cards, "news": self.news_stats()}
+
+    def context_view(self) -> dict[str, Any]:
+        return self.context_cards(refresh=True)
+
+    def _symbol_fundamentals(self) -> dict[str, dict[str, Any]]:
+        """从 symbols 表读基本面，DB 不可用时回退常量。"""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT symbol, fund_score, event_soon, earnings_date, note FROM symbols"
+                ).fetchall()
+            out = {}
+            for r in rows:
+                out[r["symbol"]] = {
+                    "fund_score": int(r["fund_score"] or 0),
+                    "event_soon": bool(r["event_soon"]),
+                    "earnings_date": r["earnings_date"],
+                    "note": r["note"] or "",
+                }
+            return out
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _upcoming_events(self, symbol: str, hours: int = 72) -> list[dict[str, Any]]:
+        """读取 72 小时内的事件（财报/听证/发布会等）。"""
+        try:
+            now = time.time()
+            with self._connect() as conn:
+                conn.executescript(
+                    "CREATE TABLE IF NOT EXISTS events ("
+                    " id INTEGER PRIMARY KEY, symbol TEXT, kind TEXT, title TEXT,"
+                    " ts REAL NOT NULL, impact TEXT DEFAULT 'mid',"
+                    " created_at REAL DEFAULT 0);"
+                )
+                rows = conn.execute(
+                    "SELECT symbol, kind, title, ts, impact FROM events "
+                    "WHERE symbol IN (?, 'ALL') AND ts BETWEEN ? AND ? ORDER BY ts",
+                    (symbol, now - hours * 3600, now + hours * 3600),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def events_view(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS events ("
+                " id INTEGER PRIMARY KEY, symbol TEXT, kind TEXT, title TEXT,"
+                " ts REAL NOT NULL, impact TEXT DEFAULT 'mid', created_at REAL DEFAULT 0);"
+            )
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM events ORDER BY ts DESC LIMIT ?", (limit,)
+            )]
+
+    def add_event(self, symbol: str, kind: str, title: str, ts: float, impact: str = "mid") -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS events ("
+                " id INTEGER PRIMARY KEY, symbol TEXT, kind TEXT, title TEXT,"
+                " ts REAL NOT NULL, impact TEXT DEFAULT 'mid', created_at REAL DEFAULT 0);"
+            )
+            cur = conn.execute(
+                "INSERT INTO events(symbol,kind,title,ts,impact,created_at) VALUES(?,?,?,?,?,?)",
+                (symbol.upper(), kind, title[:200], float(ts), impact, time.time()),
+            )
+            return {"id": cur.lastrowid, "symbol": symbol.upper(), "kind": kind,
+                    "title": title, "ts": float(ts), "impact": impact}
+
+    def _ctx_allows(self, symbol: str, side: str, cards: dict[str, Any]) -> tuple[bool, str]:
+        card = (cards or {}).get(symbol) or {}
+        if card.get("veto"):
+            return False, f"上下文否决（事件：{','.join(card.get('event_flags') or []) or '事件风险'}）"
+        bias = int(card.get("bias") or 0)
+        if bias and ((bias > 0) != (side == "LONG")):
+            return False, f"上下文偏好{'多' if bias > 0 else '空'}，与信号方向冲突"
+        return True, ""
+
+    # -- intraday strategy ---------------------------------------------
+    def _klines(self, symbol: str, interval: str = "15m", limit: int = 60) -> list[list]:
+        return self._gw("GET", "/fapi/v1/klines",
+                        {"symbol": symbol, "interval": interval, "limit": limit}, signed=False)
+
+    def _ema(values: list[float], period: int) -> float:
+        k = 2 / (period + 1)
+        out = values[0]
+        for v in values[1:]:
+            out = v * k + out * (1 - k)
+        return out
+
+    def intraday_candidates(self, account: dict[str, Any]) -> list[dict[str, Any]]:
+        equity = float(account.get("totalMarginBalance") or 0) or 0.0
+        notional = equity * self.POSITION_MULT if hasattr(self, "POSITION_MULT") else equity * 5
+        filters = self._contract_filters()
+        cards = self.context_cards()["cards"]
+        out: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM symbols WHERE enabled=1 ORDER BY sector,symbol"
+            )]
+        for row in rows:
+            symbol = row["symbol"]
+            try:
+                ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
+                volume = float(ticker.get("quoteVolume") or 0)
+                if volume < self.VOLUME_MIN:
+                    continue
+                ks = self._klines(symbol)
+                closes = [float(k[4]) for k in ks]
+                if len(closes) < 30:
+                    continue
+                fast = self._ema(closes[-30:], 9)
+                slow = self._ema(closes[-60:] if len(closes) >= 60 else closes, 21)
+                last = closes[-1]
+                funding = float(self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol},
+                                         signed=False).get("lastFundingRate") or 0) * 3 * 365 * 100
+                trend = "LONG" if fast > slow and last > fast else ("SHORT" if fast < slow and last < fast else None)
+                fund_side = "SHORT" if funding >= 30 else ("LONG" if funding <= -30 else None)
+                side = fund_side or trend
+                if not side:
+                    continue
+                reason = "资金费率" if fund_side else "趋势"
+                tp_pct = float(row.get("tp_pct") or 2.0)
+                sl_pct = float(row.get("sl_pct") or 1.5)
+                entry = last
+                tp = round(entry * (1 + tp_pct / 100 if side == "LONG" else 1 - tp_pct / 100), 2)
+                sl = round(entry * (1 - sl_pct / 100 if side == "LONG" else 1 + sl_pct / 100), 2)
+                step = filters.get(symbol, {}).get("step", 0.01)
+                qty = math.floor(notional / entry / step + 1e-9) * step if entry else 0
+                with self._connect() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO signals(ts,symbol,sector,basis_pct,funding_apr,quote_volume,bias,side,triggered,skip_reason)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (time.time(), symbol, row["sector"], None, funding, volume,
+                         int(row.get("bias") or 0), side, 1, f"intraday:{reason}"),
+                    )
+                    signal_id = cur.lastrowid
+                out.append({
+                    "signal_id": signal_id, "symbol": symbol, "sector": row["sector"], "side": side,
+                    "entry": entry, "qty": qty, "tp": tp, "sl": sl, "tp_pct": tp_pct, "sl_pct": sl_pct,
+                    "basis": 0.0, "vol": volume, "funding": funding, "reason": reason,
+                    "ctx": cards.get(symbol, {}),
+                })
+            except Exception as exc:  # noqa: BLE001
+                out.append({"symbol": symbol, "error": str(exc)[:200]})
+        out.sort(key=lambda r: -abs(r.get("funding") or 0))
+        return [c for c in out if "error" not in c]
