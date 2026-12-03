@@ -1172,22 +1172,22 @@ class TradingService(ExtraMixin, SyncMixin):
 
         best = None
         for cand in candidates:
-            basis = abs(float(cand.get("basis") or 0.0))
-            if best is None or basis > best[0]:
-                best = (basis, cand)
+            # 统一维度：基差信号看 |基差|，盘中信号看目标空间（TP 距离），避免拿 0 去比
+            if str(cand.get("signal_kind") or "") == "intraday" or cand.get("reason"):
+                entry = float(cand.get("entry") or 0.0) or 0.0
+                tp = float(cand.get("tp") or 0.0) or 0.0
+                edge = abs(tp - entry) / entry * 100 if entry else 0.0
+            else:
+                edge = abs(float(cand.get("basis") or 0.0))
+            if best is None or edge > best[0]:
+                best = (edge, cand)
         if best is None:
             return None
-        cand_basis, cand = best
-        held_basis = 0.0
-        for pos in positions:
-            if str(pos.get("symbol")) == weakest["symbol"]:
-                with self._connect() as conn:
-                    r = conn.execute(
-                        "SELECT ABS(COALESCE(basis_pct,0)) v FROM signals WHERE symbol=?"
-                        " ORDER BY id DESC LIMIT 1", (weakest["symbol"],)).fetchone()
-                held_basis = float(r["v"]) if r else 0.0
-
-        edge_gap = cand_basis - held_basis
+        cand_edge, cand = best
+        held_room = float(weakest.get("room_tp_pct") or 0.0)   # 弱仓还剩多少空间可赚
+        cand_basis = cand_edge
+        held_basis = held_room
+        edge_gap = cand_edge - held_room
         cost_pct = 0.12  # 往返成本（手续费 0.1% + 点差/滑点 0.02%）
         hold_sec = time.time() - weakest["entry_ts"] if weakest["entry_ts"] else 1e9
         reasons = []
@@ -2113,7 +2113,10 @@ class TradingService(ExtraMixin, SyncMixin):
                                 else:
                                     self._record_skip(c["signal_id"], f"{why}（闭市）", c["symbol"])
                         candidates.sort(
-                            key=lambda r: (-abs(float(r.get("basis") or 0)), -float(r.get("vol") or 0))
+                            key=lambda r: (
+                                -abs(float(r.get("basis") or 0)) if run_mode != "intraday"
+                                else -abs(float(r.get("funding") or 0)),
+                                -float(r.get("vol") or 0))
                         )
                         rotated = None
                         for idx, row in enumerate(candidates):

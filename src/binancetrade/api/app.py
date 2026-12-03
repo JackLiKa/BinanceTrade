@@ -1430,6 +1430,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def trade_diag_structure(symbol: str = Query(...)) -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503()._structure, symbol)
 
+    @app.get("/api/trade/diag/check", dependencies=guarded)
+    async def trade_diag_check(symbol: str = Query(...)) -> dict[str, Any]:
+        """只跑开仓前校验，不下单，用于核对盘中链路每一道闸。"""
+        svc = trade_or_503()
+        acct = await asyncio.to_thread(svc.account)
+        cand = None
+        for c in await asyncio.to_thread(svc.intraday_candidates, acct):
+            if c.get("symbol") == symbol:
+                cand = c
+                break
+        if cand is None:
+            return {"symbol": symbol, "found": False}
+        ok, reasons, snap = await asyncio.to_thread(svc._pre_trade_checks, cand, acct)
+        return {"symbol": symbol, "found": True, "side": cand.get("side"),
+                "passed": ok, "reasons": reasons, "checks": snap.get("checks")}
+
+    @app.get("/api/trade/diag/intraday", dependencies=guarded)
+    async def trade_diag_intraday(symbol: str = Query("")) -> dict[str, Any]:
+        svc = trade_or_503()
+        raw = await asyncio.to_thread(svc.intraday_candidates, svc.account())
+        detail: dict[str, Any] = {}
+        probe = symbol or "AMDUSDT"
+        try:
+            tk = await asyncio.to_thread(svc._gw, "GET", "/fapi/v1/ticker/24hr",
+                                         {"symbol": probe}, signed=False)
+            ks = await asyncio.to_thread(svc._klines, probe)
+            detail = {
+                "probe": probe,
+                "volume": round(float(tk.get("quoteVolume") or 0) / 1e8, 3),
+                "volume_min": getattr(svc, "VOLUME_MIN", None),
+                "klines": len(ks),
+                "volume_attr": getattr(svc, "VOLUME_MIN", "缺失"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            detail = {"probe": probe, "error": str(exc)[:200]}
+        return {"count": len(raw), "items": raw[:6],
+                "errors": [x for x in raw if "error" in x][:5], "detail": detail}
+
     @app.get("/api/trade/diag/short-gate", dependencies=guarded)
     async def trade_diag_short_gate(symbol: str = Query(...)) -> dict[str, Any]:
         svc = trade_or_503()

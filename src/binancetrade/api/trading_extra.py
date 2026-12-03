@@ -800,6 +800,7 @@ class ExtraMixin:
         return self._gw("GET", "/fapi/v1/klines",
                         {"symbol": symbol, "interval": interval, "limit": limit}, signed=False)
 
+    @staticmethod
     def _ema(values: list[float], period: int) -> float:
         k = 2 / (period + 1)
         out = values[0]
@@ -810,6 +811,8 @@ class ExtraMixin:
     def intraday_candidates(self, account: dict[str, Any]) -> list[dict[str, Any]]:
         equity = float(account.get("totalMarginBalance") or 0) or 0.0
         notional = equity * self.POSITION_MULT if hasattr(self, "POSITION_MULT") else equity * 5
+        # 兼容：模块级常量未必挂在实例上，缺失时用默认值，避免整条链路静默失败
+        vol_min = getattr(self, "VOLUME_MIN", None) or 100_000_000.0
         filters = self._contract_filters()
         cards = self.context_cards()["cards"]
         out: list[dict[str, Any]] = []
@@ -822,7 +825,7 @@ class ExtraMixin:
             try:
                 ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
                 volume = float(ticker.get("quoteVolume") or 0)
-                if volume < self.VOLUME_MIN:
+                if volume < vol_min:
                     continue
                 ks = self._klines(symbol)
                 closes = [float(k[4]) for k in ks]
@@ -837,6 +840,14 @@ class ExtraMixin:
                 fund_side = "SHORT" if funding >= 30 else ("LONG" if funding <= -30 else None)
                 side = fund_side or trend
                 if not side:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "INSERT INTO signals(ts,symbol,sector,basis_pct,funding_apr,quote_volume,"
+                            "bias,side,triggered,skip_reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (time.time(), symbol, row["sector"], None, funding, volume,
+                             int(row.get("bias") or 0), "", 0,
+                             f"intraday:无信号（现价{'<' if last < fast else '>'}EMA9、"
+                             f"EMA9{'<' if fast < slow else '>'}EMA21、费率{funding:+.0f}%）"))
                     continue
                 reason = "资金费率" if fund_side else "趋势"
                 tp_pct = float(row.get("tp_pct") or 2.0)
@@ -858,7 +869,7 @@ class ExtraMixin:
                     "signal_id": signal_id, "symbol": symbol, "sector": row["sector"], "side": side,
                     "entry": entry, "qty": qty, "tp": tp, "sl": sl, "tp_pct": tp_pct, "sl_pct": sl_pct,
                     "basis": 0.0, "vol": volume, "funding": funding, "reason": reason,
-                    "ctx": cards.get(symbol, {}),
+                    "signal_kind": "intraday", "ctx": cards.get(symbol, {}),
                 })
             except Exception as exc:  # noqa: BLE001
                 out.append({"symbol": symbol, "error": str(exc)[:200]})
