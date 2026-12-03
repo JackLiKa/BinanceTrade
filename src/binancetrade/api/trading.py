@@ -3016,9 +3016,13 @@ class TradingService(ExtraMixin, SyncMixin):
                     row = conn.execute(
                         "SELECT MAX(ts) FROM runs WHERE error IS NULL").fetchone()
                 last_ok = float(row[0] or 0) if row else 0.0
-                if now - last_ok < 900 - 60:
-                    continue          # 上一轮还新鲜，等到点
-                if now - last_ok < 900 - 600 and self._in_run:
+                # 按 15 分钟「时钟槽位」对齐（:00/:15/:30/:45），同一槽位只跑一次；
+                # 上一槽没跑成（重启/异常）时，进入新槽位立即补跑，不会漂移。
+                slot_now = int(now // 900)
+                slot_last = int(last_ok // 900) if last_ok else -1
+                if slot_now <= slot_last:
+                    continue
+                if self._in_run:
                     continue
                 self._in_run = True
                 try:

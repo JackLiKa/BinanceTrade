@@ -232,9 +232,33 @@ def news_fingerprint(text: str, n: int = 120) -> str:
     return norm[:n]
 
 
+KEYWORDS_ALL = sorted({k for ks in KEYWORDS.values() for k in ks})
+NEGATION_WORDS = ["否认", "辟谣", "澄清", "不实", "误报", "谣传", "撤销", "撤回", "取消",
+                  "结束调查", "解除", "未发现", "不存在", "无罪", "驳回", "终止"]
+RESOLVE_WORDS = ["撤销", "撤回", "取消", "结束调查", "解除", "未发现", "不存在", "无罪", "驳回", "终止"]
+
+
 def score_text(text: str) -> int:
-    pos = sum(1 for w in POS_WORDS if w in text)
-    neg = sum(1 for w in NEG_WORDS if w in text)
+    """情绪打分：正负词计数，但先处理否定/澄清语境。
+
+    否则「否认关于英伟达调查干预的报道」会因命中「调查」被判成利空，方向正好相反。
+    """
+    head = (text or "")[:200]
+    pos = sum(1 for w in POS_WORDS if w in head)
+    neg = sum(1 for w in NEG_WORDS if w in head)
+    if any(w in head for w in NEGATION_WORDS):
+        # 被否掉/被澄清的那条负面不计入；若是「撤销/结束/未发现」这类，视为转为正面
+        neg = max(0, neg - 1)
+        if any(w in head for w in RESOLVE_WORDS):
+            pos += 1
+    # 「裁员少于原计划」这类是对负面事件的削弱，不该按利空算
+    if "裁员" in head and any(w in head for w in ("减少", "低于", "缩减", "暂缓", "取消")):
+        neg = max(0, neg - 1)
+    # 纯宏观/汇率类新闻不指向具体个股，不给方向分（避免把美元走强当成某只票的利多）
+    macro_only = any(w in head for w in ("美元", "欧元", "汇率", "美债", "收益率", "日元", "美联储"))
+    company_hit = any(k.lower() in head.lower() for k in KEYWORDS_ALL) if KEYWORDS_ALL else False
+    if macro_only and not company_hit:
+        return 0
     return max(-2, min(2, pos - neg))
 
 
