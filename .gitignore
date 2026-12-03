@@ -23,6 +23,3 @@ apk/build/gen/
 .env.bak*
 *.bak.*
 *.log
-
-# build artifacts
-build/
