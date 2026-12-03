@@ -74,6 +74,14 @@ EVENT_WINDOW_MIN = 45       # 只认最近 45 分钟内的新闻
 VOLUME_MIN = 100_000_000.0
 TP_PCT = 2.0
 SHORT_CONFIRM_REQUIRED = True    # 空头必须获得确认，否则不开
+# --- 换仓（机会成本）参数 -------------------------------------------------
+ROTATE_EDGE_GAP = 1.0        # 候选基差强度需比最弱持仓高出的百分点
+ROTATE_WEAK_RATIO = 1.0      # 弱仓「距止盈空间 ÷ 距止损空间」低于此值视为没性价比
+ROTATE_MAX_PROFIT_U = 0.5    # 弱仓浮盈超过此值不平（不砍利润）
+ROTATE_MIN_HOLD_SECONDS = 600  # 持仓不足 10 分钟不换，避免来回交手续费
+ROTATE_COST_MULTIPLE = 3.0   # 收益差至少覆盖 3 倍往返成本
+SCALEOUT_RATIO = 0.5         # 剩余空间比低于此值考虑分批减仓
+SCALEOUT_MIN_PROFIT_U = 0.3  # 浮盈达到此金额才减仓
 # --- 加密相关标的的币价调整 ---------------------------------------------
 CRYPTO_BETA_SYMBOLS = {"MSTRUSDT", "COINUSDT", "HOODUSDT"}
 BTC_SYMBOL = "BTCUSDT"
@@ -1098,6 +1106,130 @@ class TradingService(ExtraMixin, SyncMixin):
             })
         return out
 
+    # -- 分批减仓：利润落袋，不让单笔回吐 ---------------------------------
+    def _scale_out(self, positions: list[dict[str, Any]]) -> int:
+        done = 0
+        for pos in positions:
+            q = self._position_quality(pos)
+            if q["ratio"] >= SCALEOUT_RATIO or q["upnl"] < SCALEOUT_MIN_PROFIT_U:
+                continue
+            qty = abs(_num(pos.get("position_amt"), 0.0) or 0.0)
+            half = _round_qty(qty / 2, MIN_QTY)
+            if half <= 0:
+                continue
+            try:
+                self._close_position(q["symbol"], q["side"], half)
+                self._audit("scale_out", {"symbol": q["symbol"], "qty": half, "ratio": q["ratio"]})
+                with self._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO decisions(ts,symbol,side,result,reasons,snapshot) VALUES(?,?,?,?,?,?)",
+                        (time.time(), q["symbol"], q["side"], "scale_out",
+                         f"分批减仓：剩余空间比 {q['ratio']} < {SCALEOUT_RATIO}、浮盈 {q['upnl']:+.2f} U，平掉一半锁定利润",
+                         json.dumps(q, ensure_ascii=False)))
+                done += 1
+            except Exception as exc:  # noqa: BLE001
+                self._audit("scale_out.failed", {"symbol": q["symbol"], "error": str(exc)[:120]})
+        return done
+
+    # -- 换仓：机会成本比较 ----------------------------------------------
+    def _position_quality(self, pos: dict[str, Any]) -> dict[str, Any]:
+        """量化一个持仓的「性价比」：还剩下多少空间 / 还要承担多少风险。"""
+        mark = _num(pos.get("mark_price"), 0.0) or 0.0
+        tp = _num(pos.get("tp_price"), 0.0) or 0.0
+        sl = _num(pos.get("stop_price"), 0.0) or 0.0
+        room_tp = abs(tp - mark) / mark * 100 if tp and mark else 0.0
+        room_sl = abs(sl - mark) / mark * 100 if sl and mark else 0.0
+        ratio = room_tp / room_sl if room_sl else 0.0
+        return {"symbol": str(pos.get("symbol")), "side": str(pos.get("side")),
+                "room_tp_pct": round(room_tp, 2), "room_sl_pct": round(room_sl, 2),
+                "ratio": round(ratio, 2), "upnl": _num(pos.get("upnl"), 0.0) or 0.0}
+
+    def _try_rotation(self, candidates: list[dict[str, Any]],
+                      positions: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """用最强候选替换最弱持仓。返回执行摘要，未执行返回 None。"""
+        if not candidates or not positions:
+            return None
+        with self._connect() as conn:
+            open_rows = {str(r["symbol"]): dict(r) for r in conn.execute(
+                "SELECT * FROM trades WHERE exit_ts IS NULL")}
+        ranked = []
+        for pos in positions:
+            q = self._position_quality(pos)
+            row = open_rows.get(q["symbol"]) or {}
+            q["entry_ts"] = float(row.get("entry_ts") or 0)
+            q["kind"] = str(row.get("kind") or "")
+            ranked.append(q)
+        ranked.sort(key=lambda q: q["ratio"])
+        weakest = ranked[0]
+
+        best = None
+        for cand in candidates:
+            basis = abs(float(cand.get("basis") or 0.0))
+            if best is None or basis > best[0]:
+                best = (basis, cand)
+        if best is None:
+            return None
+        cand_basis, cand = best
+        held_basis = 0.0
+        for pos in positions:
+            if str(pos.get("symbol")) == weakest["symbol"]:
+                with self._connect() as conn:
+                    r = conn.execute(
+                        "SELECT ABS(COALESCE(basis_pct,0)) v FROM signals WHERE symbol=?"
+                        " ORDER BY id DESC LIMIT 1", (weakest["symbol"],)).fetchone()
+                held_basis = float(r["v"]) if r else 0.0
+
+        edge_gap = cand_basis - held_basis
+        cost_pct = 0.12  # 往返成本（手续费 0.1% + 点差/滑点 0.02%）
+        hold_sec = time.time() - weakest["entry_ts"] if weakest["entry_ts"] else 1e9
+        reasons = []
+        if edge_gap < ROTATE_EDGE_GAP:
+            reasons.append(f"强度差 {edge_gap:.2f} < {ROTATE_EDGE_GAP}")
+        if weakest["ratio"] >= ROTATE_WEAK_RATIO:
+            reasons.append(f"弱仓空间比 {weakest['ratio']} ≥ {ROTATE_WEAK_RATIO}")
+        if weakest["upnl"] > ROTATE_MAX_PROFIT_U:
+            reasons.append(f"弱仓浮盈 {weakest['upnl']:+.2f} 超过 {ROTATE_MAX_PROFIT_U}")
+        if hold_sec < ROTATE_MIN_HOLD_SECONDS:
+            reasons.append(f"持仓仅 {hold_sec/60:.0f} 分钟，太短不换")
+        if edge_gap < cost_pct * ROTATE_COST_MULTIPLE:
+            reasons.append(f"强度差不足以覆盖 {ROTATE_COST_MULTIPLE} 倍成本 {cost_pct*ROTATE_COST_MULTIPLE:.2f}%")
+        if reasons:
+            self._record_skip(None, "换仓评估未执行：" + "；".join(reasons), cand.get("symbol"))
+            return None
+
+        # 先平弱仓，再开强仓
+        qty_now = 0.0
+        for pos in positions:
+            if str(pos.get("symbol")) == weakest["symbol"]:
+                qty_now = abs(_num(pos.get("position_amt"), 0.0) or 0.0)
+                break
+        if not qty_now:
+            self._record_skip(None, f"换仓中止：{weakest['symbol']} 数量为 0", cand.get("symbol"))
+            return None
+        try:
+            self._close_position(weakest["symbol"], weakest["side"], qty_now)
+        except Exception as exc:  # noqa: BLE001
+            self._audit("rotate.close_failed", {"symbol": weakest["symbol"], "error": str(exc)[:120]})
+            self._record_skip(None, f"换仓失败：平 {weakest['symbol']} 出错 {exc}", cand.get("symbol"))
+            return None
+        time.sleep(1.0)
+        opened = self._open(cand, self.account())
+        detail = {
+            "closed": weakest["symbol"], "closed_ratio": weakest["ratio"],
+            "opened": cand.get("symbol"), "candidate_basis": round(cand_basis, 2),
+            "held_basis": round(held_basis, 2), "edge_gap": round(edge_gap, 2),
+            "success": bool(opened),
+        }
+        self._audit("rotate.executed", detail)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO decisions(ts,symbol,side,result,reasons,snapshot) VALUES(?,?,?,?,?,?)",
+                (time.time(), str(cand.get("symbol") or ""), str(cand.get("side") or ""),
+                 "rotate", f"换仓：平 {weakest['symbol']}（空间比 {weakest['ratio']}）→ 开 {cand.get('symbol')}"
+                           f"（基差 {cand_basis:.2f}% vs {held_basis:.2f}%）",
+                 json.dumps(detail, ensure_ascii=False)))
+        return detail
+
     # -- 多周期方向与关键支撑压力位 --------------------------------------
     def _structure(self, symbol: str) -> dict[str, Any]:
         """返回 4h 方向、1h 时机、以及最近支撑/压力位。"""
@@ -1484,7 +1616,23 @@ class TradingService(ExtraMixin, SyncMixin):
         same = [p for p in positions if str(p.get("symbol")) == symbol]
         snapshot["checks"]["existing_position"] = len(same)
         if same:
-            reasons.append(f"{symbol} 已有持仓，不重复开仓")
+            # 不是一刀切拒绝：只有在「顺势加强」时才允许同一标的分批加仓一次
+            held_basis = 0.0
+            for pos in same:
+                with self._connect() as conn2:
+                    r2 = conn2.execute(
+                        "SELECT ABS(COALESCE(basis_pct,0)) v FROM signals WHERE symbol=?"
+                        " ORDER BY id DESC LIMIT 1", (symbol,)).fetchone()
+                held_basis = max(held_basis, float(r2["v"]) if r2 else 0.0)
+            add_basis = abs(float(candidate.get("basis") or 0.0))
+            in_profit = all((float(p.get("upnl") or 0) > 0) for p in same)
+            allow_add = (len(same) == 1 and len(positions) < MAX_POSITIONS
+                         and in_profit and add_basis >= held_basis + 0.8)
+            snapshot["checks"]["add_on"] = {"held_basis": round(held_basis, 2),
+                                            "new_basis": round(add_basis, 2),
+                                            "in_profit": in_profit, "allowed": allow_add}
+            if not allow_add:
+                reasons.append(f"{symbol} 已有持仓且不满足顺势加仓条件")
 
         limit = MAX_POSITIONS
         snapshot["checks"]["positions"] = len(positions)
@@ -1877,6 +2025,12 @@ class TradingService(ExtraMixin, SyncMixin):
                         self._control_reason = RISK_REASON
                         self._risk_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                         self._save_control()
+                # 分批减仓：只在有浮盈且剩余空间变小时执行
+                try:
+                    if positions:
+                        self._scale_out(positions)
+                except Exception:  # noqa: BLE001
+                    pass
                 # Always repair protection for existing positions.
                 stop_online = True
                 for position in positions:
@@ -1909,13 +2063,19 @@ class TradingService(ExtraMixin, SyncMixin):
                         candidates.sort(
                             key=lambda r: (-abs(float(r.get("basis") or 0)), -float(r.get("vol") or 0))
                         )
+                        rotated = None
                         for idx, row in enumerate(candidates):
-                            if len(self.positions()) >= MAX_POSITIONS:
-                                # 仓位已满：剩余候选也要留痕，方便事后复盘「当时为什么没开」
-                                for rest in candidates[idx:]:
-                                    self._record_skip(rest.get("signal_id"),
-                                                      f"仓位已满（{MAX_POSITIONS} 个），本轮未评估",
-                                                      rest.get("symbol"))
+                            live_positions = self.positions()
+                            if len(live_positions) >= MAX_POSITIONS:
+                                # 仓位已满：先看能否用更强信号替换最弱持仓（机会成本），否则留痕跳过
+                                rotated = self._try_rotation(candidates[idx:], live_positions)
+                                if rotated and rotated.get("success"):
+                                    opened += 1
+                                else:
+                                    for rest in candidates[idx:]:
+                                        self._record_skip(rest.get("signal_id"),
+                                                          f"仓位已满（{MAX_POSITIONS} 个）且无更优替换，本轮未评估",
+                                                          rest.get("symbol"))
                                 break
                             ok, why, _snap = self._pre_trade_checks(row, account)
                             if not ok:
