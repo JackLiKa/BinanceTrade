@@ -460,14 +460,25 @@ class ExtraMixin:
                 continue
             text = str(item.get("title") or "")
             senti = int(item.get("sentiment") or 0)
+            # 只认「标题里点名该公司」的新闻，并且按标题去重：
+            # 大盘综述常在正文顺带提到公司，按正文匹配会把热度分刷虚（SKHY/6.0 就是这么来的）
+            head = text.split("\n")[0][:90]
+            body = text.lower()
             for name, ticker in COMPANY_MAP.items():
-                if name.lower() not in text.lower():
+                low = name.lower()
+                # 标题点名 → 直接算；只在正文出现 → 必须是重要度 ≥3 的大新闻才算
+                if low not in head.lower() and not (imp >= 3 and low in body):
                     continue
                 if ticker in existing_tickers:
                     continue
                 rec = found.setdefault(ticker, {"ticker": ticker, "name": name, "mentions": 0,
-                                                "sentiment": 0, "theme": "", "headlines": []})
+                                                "sentiment": 0, "theme": "", "headlines": [],
+                                                "seen": set(), "weight": 0})
+                if head in rec["seen"]:
+                    continue
+                rec["seen"].add(head)
                 rec["mentions"] += 1
+                rec["weight"] += imp           # 重要度加权
                 rec["sentiment"] += senti
                 if len(rec["headlines"]) < 2:
                     rec["headlines"].append(text[:80])
@@ -500,23 +511,52 @@ class ExtraMixin:
                     side = "SHORT"
                 else:
                     side = "WATCH"   # 方向不明，先观察
-                score = rec["mentions"] * 2 + abs(rec["sentiment"]) + (1 if rec.get("theme") else 0)
+                # 打分口径：独立标题数 ×2 + 重要度 - 情绪绝对值的 1/2 + 主题加成
+                score = (rec["mentions"] * 2
+                         + round(rec.get("weight", 0) / 3.0, 1)
+                         + abs(rec["sentiment"]) / 2
+                         + (1 if rec.get("theme") else 0))
                 reason = "；".join(filter(None, [
                     f"新闻提及 {rec['mentions']} 次",
                     f"情绪 {rec['sentiment']:+d}",
                     rec.get("theme") or "",
                     (rec["headlines"][0] if rec["headlines"] else ""),
                 ]))
+                rec.pop("seen", None)
+                # 标的自检：合约存在 + 成交额 ≥1 亿 + 点差 ≤0.15%，通过才进「待加入宇宙」队列
+                status, check_note = "pending_universe", ""
+                try:
+                    tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
+                    vol = float(tk.get("quoteVolume") or 0)
+                    book = self._gw("GET", "/fapi/v1/depth", {"symbol": symbol, "limit": 5}, signed=False)
+                    bid = float(book["bids"][0][0]) if book.get("bids") else 0
+                    ask = float(book["asks"][0][0]) if book.get("asks") else 0
+                    spread = (ask - bid) / bid * 100 if bid and ask else 99
+                    check_note = f"自检：成交额 {vol/1e8:.2f} 亿、点差 {spread:.3f}%"
+                    if vol < 1e8 or spread > 0.15:
+                        status = "rejected"
+                        check_note += "（未达 1 亿/0.15% 门槛，仅观察）"
+                except Exception as exc:  # noqa: BLE001
+                    status = "rejected"
+                    check_note = f"自检失败：{str(exc)[:60]}"
+                reason = f"{reason}；{check_note}" if check_note else reason
                 cur = conn.execute(
                     "INSERT INTO candidates(ticker,symbol,name,sector,side,score,mentions,reason,"
-                    "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?,?)"
+                    "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT(ticker) DO UPDATE SET score=excluded.score, side=excluded.side,"
-                    " mentions=excluded.mentions, reason=excluded.reason, updated_at=excluded.updated_at"
+                    " mentions=excluded.mentions, reason=excluded.reason, status=excluded.status,"
+                    " updated_at=excluded.updated_at"
                     " WHERE candidates.status='proposed'",
                     (ticker, symbol, rec["name"], "待分类", side, float(score), rec["mentions"],
-                     reason[:400], time.time(), time.time()),
+                     reason[:400], status, time.time(), time.time()),
                 )
                 added += cur.rowcount
+        # 过期清理：6 小时没再被点名、且仍处于待审的候选，标为 expired，
+        # 避免「大盘综述刷出来的高分」长期挂在候选池里误导决策
+        with self._connect() as conn:
+            conn.execute("UPDATE candidates SET status='expired', updated_at=? "
+                         "WHERE status IN ('proposed','pending_universe') AND updated_at < ?",
+                         (time.time(), time.time() - 6 * 3600))
         auto = self._auto_adopt_candidates()
         return {"news_scanned": len(news), "matched": len(found), "upserted": added,
                 "auto_adopted": auto}
@@ -948,7 +988,12 @@ class ExtraMixin:
             try:
                 ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
                 volume = float(ticker.get("quoteVolume") or 0)
-                if volume < vol_min:
+                # 薄盘分级：这些标的允许以 1500 万成交额入场（数量减半、只允许 1 只）
+                thin_min = 15_000_000.0
+                if symbol in {"RKLBUSDT"}:
+                    if volume < thin_min:
+                        continue
+                elif volume < vol_min:
                     continue
                 ks = self._klines(symbol)
                 closes = [float(k[4]) for k in ks]

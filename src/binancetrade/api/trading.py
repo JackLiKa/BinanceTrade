@@ -39,7 +39,7 @@ BIAS_DEFAULT = {
 }
 LEVERAGE = 10
 POSITION_MULT = 5
-MAX_POSITIONS = 2
+MAX_POSITIONS = 3
 MIN_QTY = 0.01
 MIN_NOTIONAL = 5.0
 BASIS_THRESHOLD = 2.0          # 核心标的门槛
@@ -47,7 +47,7 @@ SATELLITE_THRESHOLD = 2.5      # 卫星标的门槛
 CORE_SYMBOLS = {
     "NVDAUSDT", "MUUSDT", "AMDUSDT", "TSMUSDT", "ETNUSDT", "VRTUSDT",
 }
-MAX_SATELLITE_POSITIONS = 1
+MAX_SATELLITE_POSITIONS = 2
 SECTOR_GAP_MIN = 1.2        # 板块内相对偏离门槛（百分点）
 SECTOR_GAP_MOMENTUM_MIN = 2.0   # 动量腿要求的基差差
 SECTOR_GAP_REL_MIN = 3.0        # 动量腿要求的 20 日相对强度
@@ -78,6 +78,10 @@ EXTREME_BTC_PCT = 8.0
 CRYPTO_PROXY = {"COINUSDT", "MSTRUSDT", "HOODUSDT", "CRCLUSDT"}
 # —— 高基差例外：基差足够极端时允许薄盘半仓介入 ——
 HIGH_BASIS_PCT = 4.0
+# 薄盘分级：卫星/能源类永续普遍不足 1 亿，单独开一档半仓权限
+THIN_VOLUME_MIN = 15_000_000.0
+THIN_SPREAD_MAX = 0.10
+THIN_SYMBOLS = {"RKLBUSDT"}
 HIGH_BASIS_MIN_VOLUME = 50_000_000.0
 TP_PCT = 2.0
 SHORT_CONFIRM_REQUIRED = True    # 空头必须获得确认，否则不开
@@ -107,7 +111,7 @@ TP_BUFFER_PCT = 0.10         # 止盈放在关键位内侧的缓冲
 SHORT_BLOWUP_WORDS = ["下调", "亏损", "诉讼", "制裁", "违约", "召回", "停产", "调查",
                       "退市", "减值", "暴雷", "下调评级", "指引下修"]
 # --- 风险预算与成本模型 -------------------------------------------------
-RISK_PER_TRADE_PCT = 1.0     # 每笔最大亏损 = 权益的 1%
+RISK_PER_TRADE_PCT = 2.0     # 每笔最大亏损 = 权益的 2%（2026-12-04 由 1% 上调，连续两周正收益后再议 3%）
 ATR_SL_MULT = 1.2            # 止损 = 1.2 × 15m ATR
 ATR_TP_MULT = 1.8            # 止盈 = 1.8 × 15m ATR
 SL_MIN_PCT, SL_MAX_PCT = 0.8, 3.0
@@ -439,7 +443,7 @@ class TradingService(ExtraMixin, SyncMixin):
             reason = "美股报价缺失"
         elif abs(basis) < threshold:
             reason = f"|basis|={abs(basis):.2f}% < {threshold}%（{'核心' if symbol in CORE_SYMBOLS else '卫星'}）"
-        elif volume < VOLUME_MIN and high_basis_exempt:
+        elif volume < VOLUME_MIN and (high_basis_exempt or thin_ok):
             reason = None
         elif volume < VOLUME_MIN:
             reason = f"成交额 {volume:.0f} < {VOLUME_MIN:.0f}"
@@ -1794,6 +1798,32 @@ class TradingService(ExtraMixin, SyncMixin):
                     f"{symbol} 属加密代理，暂停开新仓")
         return None
 
+    def _sector_direction_clear(self, sector: str, side: str | None) -> bool:
+        """同板块要开第二只时，要求该板块方向足够明确：4h 趋势与信号方向一致。"""
+        side = str(side or "").upper()
+        if side not in ("LONG", "SHORT"):
+            return False
+        try:
+            with self._connect() as conn:
+                syms = [r["symbol"] for r in conn.execute(
+                    "SELECT symbol FROM symbols WHERE sector=? AND enabled=1", (sector,))]
+        except Exception:  # noqa: BLE001
+            return False
+        aligned = 0
+        checked = 0
+        for sym in syms[:4]:
+            try:
+                info = self._structure(sym)
+            except Exception:  # noqa: BLE001
+                continue
+            direction = int(((info or {}).get("htf") or {}).get("direction") or 0)
+            if not direction:
+                continue
+            checked += 1
+            if (direction > 0) == (side == "LONG"):
+                aligned += 1
+        return checked > 0 and aligned / checked >= 0.6
+
     def _pre_trade_checks(self, candidate: dict[str, Any], account: dict[str, Any]) -> tuple[bool, list[str], dict]:
         """返回 (是否通过, 失败原因, 决策快照)。每一笔都必须独立过一遍。"""
         symbol = str(candidate.get("symbol"))
@@ -1802,6 +1832,47 @@ class TradingService(ExtraMixin, SyncMixin):
         reasons: list[str] = []
         snapshot: dict[str, Any] = {"symbol": symbol, "side": side, "entry": entry,
                                     "ts": time.time(), "checks": {}}
+        # 薄盘分级：点差要求更严、数量减半、同时只允许 1 只
+        if symbol in THIN_SYMBOLS:
+            try:
+                book = self._gw("GET", "/fapi/v1/depth", {"symbol": symbol, "limit": 5}, signed=False)
+                bid = float(book["bids"][0][0]); ask = float(book["asks"][0][0])
+                sp = (ask - bid) / bid * 100
+                snapshot["checks"]["thin_spread"] = round(sp, 3)
+                if sp > THIN_SPREAD_MAX:
+                    reasons.append(f"薄盘点差 {sp:.3f}% > {THIN_SPREAD_MAX}%")
+            except Exception:  # noqa: BLE001
+                pass
+            held_thin = [str(q.get("symbol")) for q in self.positions()
+                         if str(q.get("symbol")) in THIN_SYMBOLS]
+            if held_thin and symbol not in held_thin:
+                reasons.append(f"薄盘仓位已达上限 1 只（{','.join(held_thin)}）")
+
+        # 摩擦控制（2026-12-04）：止盈后 15 分钟不追、同标的当日最多 3 次、当日净亏达 2 倍预算就停手
+        try:
+            day_start = time.time() - 24 * 3600
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT exit_reason, exit_ts FROM trades WHERE symbol=? AND exit_ts > ?"
+                    " ORDER BY exit_ts DESC LIMIT 1", (symbol, time.time() - 900)).fetchone()
+            if row and str(row["exit_reason"]) == "止盈":
+                mins = int((time.time() - float(row["exit_ts"])) / 60)
+                snapshot["checks"]["tp_cooldown"] = f"{mins} 分钟前刚止盈"
+                return False, [f"止盈冷却：{mins} 分钟前刚在该标的止盈，15 分钟内不追同一标的"], snapshot
+            with self._connect() as conn:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) c, COALESCE(SUM(pnl_net),0) p FROM trades"
+                    " WHERE symbol=? AND (entry_ts > ? OR exit_ts > ?)",
+                    (symbol, day_start, day_start)).fetchone()
+            if cnt and int(cnt["c"]) >= 3:
+                snapshot["checks"]["daily_count"] = f"24h 已开 {cnt['c']} 次"
+                return False, [f"当日该标的已交易 {cnt['c']} 次（上限 3），不再开新仓"], snapshot
+            if cnt and float(cnt["p"]) <= -2 * (equity * RISK_PER_TRADE_PCT / 100):
+                snapshot["checks"]["daily_loss"] = round(float(cnt["p"]), 3)
+                return False, [f"该标的 24h 净亏 {cnt['p']:+.2f} U，已达 2 倍风险预算，当日停手"], snapshot
+        except Exception:  # noqa: BLE001
+            pass
+
         # 止损冷却：半小时内刚被止损的标的，不立刻反手再进（避免来回被打）
         try:
             with self._connect() as conn:
@@ -2004,10 +2075,22 @@ class TradingService(ExtraMixin, SyncMixin):
             with self._connect() as conn:
                 rows = {r["symbol"]: r["sector"] for r in conn.execute("SELECT symbol, sector FROM symbols")}
             sector = rows.get(symbol, "未分类")
-            held_sectors = {rows.get(str(p.get("symbol")), "未分类") for p in positions}
-            snapshot["checks"]["sector"] = {"self": sector, "held": sorted(held_sectors)}
-            if sector in held_sectors:
-                reasons.append(f"板块 {sector} 已有持仓，不做同板块叠加")
+            held = [str(p.get("symbol")) for p in positions]
+            held_sectors = [rows.get(sym, "未分类") for sym in held]
+            same = [sym for sym in held if rows.get(sym, "未分类") == sector]
+            snapshot["checks"]["sector"] = {"self": sector, "held": sorted(set(held_sectors)),
+                                            "same_count": len(same)}
+            # 同板块最多 2 只；要开第二只，必须该板块多空方向足够明确（趋势与 4h 同向）
+            if len(same) >= 2:
+                reasons.append(f"板块 {sector} 已有 {len(same)} 只持仓，达到同板块上限 2")
+            elif len(same) == 1:
+                try:
+                    trend_ok = self._sector_direction_clear(sector, candidate.get("side"))
+                except Exception:  # noqa: BLE001
+                    trend_ok = False
+                snapshot["checks"]["sector"]["second_leg"] = trend_ok
+                if not trend_ok:
+                    reasons.append(f"板块 {sector} 已有 1 只，第二只要求方向明确（趋势与 4h 同向）")
         except Exception:  # noqa: BLE001
             pass
 
@@ -2016,8 +2099,10 @@ class TradingService(ExtraMixin, SyncMixin):
             ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False) or {}
             vol = _num(ticker.get("quoteVolume"), 0.0) or 0.0
             snapshot["checks"]["volume"] = vol
-            if vol < VOLUME_MIN:
-                reasons.append(f"成交额 {vol:.0f} < {VOLUME_MIN:.0f}")
+            vol_floor = 15_000_000.0 if symbol in THIN_SYMBOLS else VOLUME_MIN
+            snapshot["checks"]["volume"] = {"vol": round(vol, 0), "floor": vol_floor}
+            if vol < vol_floor:
+                reasons.append(f"成交额 {vol:.0f} < {vol_floor:.0f}")
         except Exception as exc:  # noqa: BLE001
             reasons.append(f"行情获取失败 {exc}")
 
@@ -2099,6 +2184,8 @@ class TradingService(ExtraMixin, SyncMixin):
         filters = candidate.get("filters") or {}
         step = filters.get("step", MIN_QTY)
         qty = _round_qty(notional / entry, step) if entry else 0.0
+        if symbol in THIN_SYMBOLS:      # 薄盘半仓
+            qty = _round_qty(max(qty * 0.5, step), step)
         candidate["notional"] = round(qty * entry, 2)
         candidate["margin"] = round(qty * entry / LEVERAGE, 2)
         with self._connect() as conn:
@@ -2810,6 +2897,8 @@ class TradingService(ExtraMixin, SyncMixin):
             return [dict(r) for r in conn.execute("SELECT * FROM symbols ORDER BY sector,symbol")]
 
     # -- scheduler --------------------------------------------------------
+    _in_run: bool = False
+
     def start(self, enabled: bool = True) -> None:
         if not enabled or self._thread and self._thread.is_alive():
             return
@@ -2823,20 +2912,45 @@ class TradingService(ExtraMixin, SyncMixin):
             self._reconcile_thread.start()
 
     def _loop(self) -> None:
-        """服务内调度：每 15 分钟整点跑一次（0/15/30/45 分），用 last_run 去重。"""
-        last_slot = None
-        while not self._stop.wait(30):
-            now = datetime.now(timezone.utc)
-            if now.minute % 15 != 0:
-                continue
-            slot = now.strftime("%Y%m%d%H%M")
-            if slot == last_slot:
-                continue
-            last_slot = slot
+        """服务内调度：每 15 分钟跑一次。
+
+        取数 21 秒、再叠加重启/慢盘，靠「整分判断」容易漏轮；这里改成：
+        每 10 秒醒一次，若距上次成功运行 ≥ SCHEDULE_INTERVAL 就补跑，异常必须留痕。
+        """
+        while not self._stop.wait(10):
             try:
-                self.run_once(execute=True)
-            except Exception:  # noqa: BLE001
-                pass
+                now = time.time()
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT MAX(ts) FROM runs WHERE error IS NULL").fetchone()
+                last_ok = float(row[0] or 0) if row else 0.0
+                if now - last_ok < 900 - 60:
+                    continue          # 上一轮还新鲜，等到点
+                if now - last_ok < 900 - 600 and self._in_run:
+                    continue
+                self._in_run = True
+                try:
+                    self.run_once(execute=True)
+                finally:
+                    self._in_run = False
+            except Exception as exc:  # noqa: BLE001
+                # 调度异常必须落库 + 告警，绝不能静默
+                try:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "INSERT INTO runs(ts,scanned,triggered,opened,closed,error,duration_ms)"
+                            " VALUES(?,?,?,?,?,?,?)",
+                            (time.time(), 0, 0, 0, 0, f"scheduler:{str(exc)[:200]}", 0))
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    import json as _json
+                    with open("/home/wmac/astrbot/data/trading/alerts.jsonl", "a", encoding="utf-8") as fh:
+                        fh.write(_json.dumps({"ts": time.time(), "kind": "scheduler_error",
+                                              "msg": f"调度线程异常：{str(exc)[:160]}"},
+                                             ensure_ascii=False) + "\n")
+                except Exception:  # noqa: BLE001
+                    pass
 
     def stop(self) -> None:
         self._stop.set()

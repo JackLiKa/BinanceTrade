@@ -1495,6 +1495,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rows = await asyncio.to_thread(svc.shadow_scan, True)
         return {"probe": rows}
 
+    @app.get("/api/trade/scheduler", dependencies=guarded)
+    async def trade_scheduler() -> dict[str, Any]:
+        svc = trade_or_503()
+        th = getattr(svc, "_thread", None)
+        with svc._connect() as conn:
+            row = conn.execute("SELECT MAX(ts) FROM runs WHERE error IS NULL").fetchone()
+        last_ok = float(row[0] or 0) if row else 0.0
+        return {"thread_alive": bool(th and th.is_alive()),
+                "in_run": bool(getattr(svc, "_in_run", False)),
+                "last_ok_run": last_ok,
+                "seconds_since_ok": round(time.time() - last_ok, 1) if last_ok else None,
+                "interval": 900}
+
     @app.get("/api/trade/shadow", dependencies=guarded)
     async def trade_shadow(limit: int = Query(20)) -> dict[str, Any]:
         svc = trade_or_503()
