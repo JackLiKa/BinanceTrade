@@ -96,23 +96,40 @@ class GoogleAuthError(Exception):
 
 
 class GoogleAuthStore:
+    """Google 登录用户库。
+
+    库打不开或不可写时降级为 `available=False`，不再让整条导入链炸掉
+    （典型场景：以无 var/auth.db 写权限的用户导入 binancetrade.api 只做校验）。
+    """
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self._connect() as conn:
-            conn.executescript(SCHEMA)
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(google_users)")}
-            if "is_admin" not in columns:
-                conn.execute("ALTER TABLE google_users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
-            conn.commit()
+        self.available = True
+        self.init_error = ""
         try:
-            self.db_path.chmod(0o600)
-        except OSError:
-            pass
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._connect() as conn:
+                conn.executescript(SCHEMA)
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(google_users)")}
+                if "is_admin" not in columns:
+                    conn.execute("ALTER TABLE google_users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+                conn.commit()
+            try:
+                self.db_path.chmod(0o600)
+            except OSError:
+                pass
+        except (sqlite3.Error, OSError, GoogleAuthError) as exc:
+            self.available = False
+            self.init_error = str(exc)[:200]
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        if not getattr(self, "available", True):
+            raise GoogleAuthError("google auth store unavailable", 503)
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=10)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            raise GoogleAuthError("google auth store unavailable", 503) from exc
         conn.row_factory = sqlite3.Row
         return conn
 

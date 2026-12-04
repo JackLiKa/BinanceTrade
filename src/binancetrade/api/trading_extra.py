@@ -17,7 +17,7 @@ import sqlite3
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 WSCN_API = "https://api-one-wscn.awtmt.com"
@@ -105,13 +105,27 @@ EARNINGS_SYMBOLS = {
     "MRVLUSDT": "MRVL", "ALABUSDT": "ALAB", "CRWVUSDT": "CRWV", "ETNUSDT": "ETN",
     "VRTUSDT": "VRT", "GEVUSDT": "GEV", "ORCLUSDT": "ORCL", "PLTRUSDT": "PLTR",
     "COINUSDT": "COIN", "MSTRUSDT": "MSTR", "HOODUSDT": "HOOD", "DELLUSDT": "DELL",
-    "SPCXUSDT": "SPCX",
+    "SPCXUSDT": "SPCX", "STXXUSDT": "STX",
 }
 
 # 自动采纳规则：分数够高，或情绪极端（极端利好/利空）
 AUTO_ADOPT_SCORE = 8.0
 AUTO_ADOPT_ABS_SENTI = 3
 AUTO_ADOPT_MAX_PER_SCAN = 2
+
+# ===== 新闻驱动 shadow（只记录，不下单）=================================
+# 硬约束：本模块只写本地 SQLite，不存在任何下单分支；不要在这里引入
+# 任何真实下单接口（order / algoOrder / auto-live）调用。
+SHADOW_ONLY = True
+NEWS_SHADOW_INTERVAL_SECONDS = 60       # 挂在 news-sync 循环里，最快 60 秒检查一次
+NEWS_SHADOW_TP_PCT = 2.0                # 虚拟止盈
+NEWS_SHADOW_SL_PCT = 1.5                # 虚拟止损
+NEWS_SHADOW_VOL_MULT = 3.0              # 最近一根 15m 量 ≥ 近 20 根均量 3 倍
+NEWS_SHADOW_MAX_OPEN = 2                # 同时最多 2 条 open
+NEWS_SHADOW_NOTIONAL_PCT = 2.0          # 单笔虚拟 notional = 权益 × 2%
+NEWS_SHADOW_TOTAL_PCT = 5.0             # open 合计 ≤ 权益 × 5%
+NEWS_SHADOW_LEVERAGE = 1                # 虚拟杠杆，只用于记录口径
+NEWS_SHADOW_DEDUP_SECONDS = 4 * 3600    # 同一标的 4 小时内不重复开 shadow
 
 # ===== 候选发现：公司词典（中文/英文名 → 美股代码）=====
 COMPANY_MAP = {
@@ -126,7 +140,8 @@ COMPANY_MAP = {
     "高通": "QCOM", "Qualcomm": "QCOM", "英特尔": "INTC", "Intel": "INTC",
     "超微电脑": "SMCI", "Super Micro": "SMCI", "Arista": "ANET",
     "Ciena": "CIEN", "相干": "COHR", "Coherent": "COHR", "康宁": "GLW",
-    "Lumentum": "LITE", "西部数据": "WDC", "希捷": "STX", "闪迪": "SNDK",
+    "Lumentum": "LITE", "西部数据": "WDC", "闪迪": "SNDK",
+    "希捷": "STX", "Seagate": "STX", "希捷科技": "STX",
     "德州仪器": "TXN", "应用材料": "AMAT", "泛林": "LRCX", "科磊": "KLAC",
     "康明斯": "CMI", "卡特彼勒": "CAT", "西门子能源": "SMNEY",
     "第一太阳能": "FSLR", "特斯拉": "TSLA", "Tesla": "TSLA",
@@ -134,6 +149,13 @@ COMPANY_MAP = {
     "亚马逊": "AMZN", "Amazon": "AMZN", "谷歌": "GOOGL", "Alphabet": "GOOGL",
     "Meta": "META", "奈飞": "NFLX", "Netflix": "NFLX",
     "阿斯麦": "ASML", "ASML": "ASML", "Arm": "ARM", "美超微": "SMCI",
+}
+
+# 明确禁止映射的标的：币安同名合约与美股标的是完全不同的东西
+# STXUSDT 是 Stacks 代币（现价 ~0.23 美元），与希捷（Seagate，正股 STX ~581 美元）无关；
+# 希捷对应币安 STXXUSDT（TradFi 永续，~549 美元）。
+EXCLUDED_SYMBOLS = {
+    "STXUSDT": "STXUSDT 是 Stacks 代币，与希捷无关；希捷请用 STXXUSDT → STX",
 }
 
 # 政策/主题 → 受益或受损方向（用于给候选打方向标签）
@@ -187,8 +209,10 @@ def fetch_news(limit: int = 40) -> list[dict[str, Any]]:
         for it in (data.get("data") or {}).get("items", []):
             text = re.sub(r"<[^>]+>", "", it.get("content_text") or it.get("title") or "").strip()
             if text:
+                uri = it.get("uri") or (f"https://wallstreetcn.com/livenews/{it['id']}"
+                                        if it.get("id") else "")
                 items.append({"text": text, "ts": it.get("display_time") or now,
-                              "channel": channel, "kind": "live"})
+                              "channel": channel, "kind": "live", "url": uri, "id": it.get("id")})
     try:
         data = _http_json(
             f"{WSCN_API}/apiv1/content/information-flow?channel=global&accept=article&limit={limit}"
@@ -196,8 +220,11 @@ def fetch_news(limit: int = 40) -> list[dict[str, Any]]:
         for it in (data.get("data") or {}).get("items", []):
             text = re.sub(r"<[^>]+>", "", it.get("content_short") or it.get("title") or "").strip()
             if text:
+                res = it.get("resource") or {}
+                uri = res.get("uri") or it.get("uri") or ""
                 items.append({"text": text, "ts": it.get("display_time") or now,
-                              "channel": "global", "kind": "article"})
+                              "channel": "global", "kind": "article", "url": uri,
+                              "id": res.get("id") or it.get("id")})
     except Exception:  # noqa: BLE001
         pass
     _NEWS_MEMORY["ts"] = now
@@ -346,7 +373,8 @@ class ExtraMixin:
             tags = sorted({w for w in (HIGH_WEIGHT + MED_WEIGHT) if w.lower() in text.lower()})[:6]
             rows.append((nid, float(it.get("ts") or time.time()), it.get("channel") or "",
                          text[:1000], ",".join(symbols), score_text(text),
-                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags), fp))
+                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags), fp,
+                         (it.get("url") or "").strip()))
         with self._connect() as conn:
             self._news_ddl(conn)
             self._news_migrate(conn)
@@ -355,6 +383,7 @@ class ExtraMixin:
                 " WHERE ts > ? AND dup_of IS NULL AND fp IS NOT NULL",
                 (time.time() - 21600,))]
             before = conn.total_changes
+            new_items: list[dict[str, Any]] = []
             for r in rows:
                 fp = r[9]
                 dup = None
@@ -395,14 +424,23 @@ class ExtraMixin:
                     continue
                 conn.execute(
                     "INSERT OR IGNORE INTO news(id, ts, channel, title, source, symbols,"
-                    " sentiment, kind, importance, tags, fp)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (r[0], r[1], r[2], r[3], "华尔街见闻", r[4], r[5], r[6], r[7], r[8], r[9]),
+                    " sentiment, kind, importance, tags, fp, url)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (r[0], r[1], r[2], r[3], "华尔街见闻", r[4], r[5], r[6], r[7], r[8], r[9],
+                     r[10] if len(r) > 10 else None),
                 )
                 recent.append({"id": r[0], "ts": r[1], "fp": fp, "symbols": r[4],
                                "sentiment": r[5]})
+                new_items.append({"id": r[0], "title": r[3], "kind": r[6], "importance": r[7]})
             inserted = conn.total_changes - before
             conn.execute("DELETE FROM news WHERE ts < ?", (time.time() - NEWS_TTL_DAYS * 86400,))
+        # LLM 二次判定（后台线程，失败不影响主链路，只写 llm_* 字段）
+        if new_items:
+            try:
+                from .llm_news import enqueue as _llm_enqueue
+                _llm_enqueue(self.db_path, list(KEYWORDS.keys()), new_items)
+            except Exception:  # noqa: BLE001
+                pass
         return inserted
 
     @staticmethod
@@ -553,9 +591,11 @@ class ExtraMixin:
 
     def scan_candidates(self, limit_news: int = 60) -> dict:
         """从重要新闻中提取新标的，写入 candidates（proposed）。"""
+        from .trading import us_ticker  # 延迟导入，避免与 trading.py 循环依赖
+
         news = self.news_recent(limit_news)
         existing = {r["symbol"] for r in self.symbols()}
-        existing_tickers = {s.replace("USDT", "") for s in existing}
+        existing_tickers = {us_ticker(s) for s in existing}
         found: dict[str, dict] = {}
 
         for item in news:
@@ -650,7 +690,7 @@ class ExtraMixin:
                     " ON CONFLICT(ticker) DO UPDATE SET score=excluded.score, side=excluded.side,"
                     " mentions=excluded.mentions, reason=excluded.reason, status=excluded.status,"
                     " updated_at=excluded.updated_at"
-                    " WHERE candidates.status='proposed'",
+                    " WHERE candidates.status IN ('proposed','pending_universe')",
                     (ticker, symbol, rec["name"], "待分类", side, float(score), rec["mentions"],
                      reason[:400], status, time.time(), time.time()),
                 )
@@ -671,7 +711,8 @@ class ExtraMixin:
         with self._connect() as conn:
             self._cand_ddl(conn)
             rows = [dict(r) for r in conn.execute(
-                "SELECT * FROM candidates WHERE status='proposed' ORDER BY score DESC"
+                "SELECT * FROM candidates WHERE status IN ('proposed','pending_universe')"
+                " ORDER BY score DESC"
             )]
             for row in rows:
                 if len(adopted) >= AUTO_ADOPT_MAX_PER_SCAN:
@@ -679,7 +720,13 @@ class ExtraMixin:
                 side = row["side"]
                 if side not in ("LONG", "SHORT"):
                     continue
+                if row["symbol"] in EXCLUDED_SYMBOLS:
+                    continue
                 reason_text = row["reason"] or ""
+                # 只有通过标的自检的候选才允许自动进池；被成交额门槛挡掉的
+                # （reason 里带「未达 1 亿」）仍留在候选池等人工处理。
+                if "自检：" not in reason_text or "未达 1 亿" in reason_text:
+                    continue
                 extreme = False
                 for token in ("情绪 +3", "情绪 -3", "情绪 +4", "情绪 -4", "情绪 +5", "情绪 -5"):
                     if token in reason_text:
@@ -691,8 +738,10 @@ class ExtraMixin:
                 conn.execute(
                     "INSERT INTO symbols(symbol,sector,bias,enabled,note) VALUES(?,?,?,1,?)"
                     " ON CONFLICT(symbol) DO UPDATE SET bias=excluded.bias, enabled=1,"
-                    " note=CASE WHEN note IS NULL OR note='' THEN excluded.note ELSE note END",
-                    (row["symbol"], "新闻驱动", bias, f"自动采纳：{reason_text[:120]}"),
+                    " note=CASE WHEN note IS NULL OR note='' OR note LIKE '自动采纳：%'"
+                    " THEN excluded.note ELSE note END",
+                    (row["symbol"], "新闻驱动", bias,
+                     f"自动采纳：{reason_text[:120]}；等流动起来再评估"),
                 )
                 conn.execute(
                     "UPDATE candidates SET status='adopted', updated_at=?,"
@@ -717,6 +766,8 @@ class ExtraMixin:
     def adopt_candidate(self, symbol: str, sector: str = "自选", bias: int | None = None) -> dict:
         """把候选写进 symbols 并启用；bias 不传则按候选方向。"""
         symbol = symbol.upper()
+        if symbol in EXCLUDED_SYMBOLS:
+            raise ValueError(EXCLUDED_SYMBOLS[symbol])
         with self._connect() as conn:
             self._cand_ddl(conn)
             row = conn.execute("SELECT * FROM candidates WHERE symbol=?", (symbol,)).fetchone()
@@ -770,6 +821,14 @@ class ExtraMixin:
             last_earnings = time.time()
             while True:
                 self.news_sync()
+                # 新闻驱动 shadow：只记录，不触发任何真实交易。挂在同一个
+                # news-sync 线程里，节流 60 秒（循环本身 360 秒一轮）。
+                if time.time() - globals().get("_LAST_NEWS_SHADOW", 0) >= NEWS_SHADOW_INTERVAL_SECONDS:
+                    try:
+                        self.news_shadow_scan()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    globals()["_LAST_NEWS_SHADOW"] = time.time()
                 if time.time() - globals().get("_LAST_PRUNE", 0) > 24 * 3600:
                     try:
                         self.prune_data()
@@ -810,7 +869,7 @@ class ExtraMixin:
         with self._connect() as conn:
             self._news_ddl(conn)
             return [dict(r) for r in conn.execute(
-                "SELECT id,ts,channel,kind,title,symbols,sentiment,importance,tags"
+                "SELECT id,ts,channel,kind,title,url,symbols,sentiment,importance,tags"
                 " FROM news WHERE dup_of IS NULL ORDER BY ts DESC LIMIT ?", (limit,)
             )]
 
@@ -1068,6 +1127,379 @@ class ExtraMixin:
             return False, f"上下文偏好{'多' if bias > 0 else '空'}，与信号方向冲突"
         return True, ""
 
+    # -- 新闻驱动 shadow（只记录，不下单）--------------------------------
+    def _news_shadow_ddl(self, conn) -> None:
+        conn.executescript(
+            "CREATE TABLE IF NOT EXISTS news_shadow ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " symbol TEXT NOT NULL, ticker TEXT, side TEXT NOT NULL,"
+            " score REAL DEFAULT 0, sentiment INTEGER DEFAULT 0,"
+            " trigger_ts REAL NOT NULL, entry_ref REAL, tp REAL, sl REAL,"
+            " vol_ratio REAL, key_level REAL,"
+            " status TEXT NOT NULL DEFAULT 'open',"
+            " exit_ts REAL, exit_price REAL, ret_pct REAL, outcome TEXT,"
+            " reason TEXT, equity REAL, notional REAL, created_at REAL);"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_news_shadow_ts "
+                     "ON news_shadow(trigger_ts)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_news_shadow_status "
+                     "ON news_shadow(status)")
+
+    def _news_shadow_score(self, symbol: str) -> tuple[float, int, str]:
+        """取候选池里该标的的分数/情绪；没有候选时按最近新闻现算一个口径。"""
+        with self._connect() as conn:
+            try:
+                row = conn.execute(
+                    "SELECT score, reason FROM candidates WHERE symbol=?"
+                    " ORDER BY updated_at DESC LIMIT 1", (symbol,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+        if row is not None:
+            reason = str(row["reason"] or "")
+            m = re.search(r"情绪\s*([+-]?\d+)", reason)
+            senti = int(m.group(1)) if m else 0
+            return round(float(row["score"] or 0), 2), senti, reason[:180]
+        # 兜底：最近 80 条新闻里标题点名该标的的次数 + 情绪
+        try:
+            from .trading import us_ticker
+
+            ticker = us_ticker(symbol)
+        except Exception:  # noqa: BLE001
+            ticker = symbol.removesuffix("USDT")
+        kws = [ticker] + list(KEYWORDS.get(symbol) or [])
+        mentions, senti_sum = 0, 0
+        try:
+            for item in self.news_recent(80):
+                title = str(item.get("title") or "").lower()
+                if any(k.lower() in title for k in kws):
+                    mentions += 1
+                    senti_sum += int(item.get("sentiment") or 0)
+        except Exception:  # noqa: BLE001
+            pass
+        score = round(mentions * 2 + abs(senti_sum) / 2, 2)
+        return score, senti_sum, f"新闻标题命中 {mentions} 次"
+
+    def _news_shadow_equity(self) -> float:
+        """虚拟权益：优先账户总保证金余额，取不到则用最近一次权益快照。"""
+        try:
+            acct = self.account()
+            eq = float(acct.get("totalMarginBalance") or 0)
+            if eq > 0:
+                return eq
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT margin FROM equity_curve ORDER BY ts DESC LIMIT 1").fetchone()
+            return float(row["margin"] or 0) if row else 0.0
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    @staticmethod
+    def _news_shadow_us_close(ts: float) -> float:
+        """触发时刻之后最近一次美股常规收盘（ET 16:00）的 UTC 时间戳。"""
+        try:
+            from zoneinfo import ZoneInfo
+
+            et = datetime.fromtimestamp(ts, timezone.utc).astimezone(ZoneInfo("America/New_York"))
+        except Exception:  # noqa: BLE001
+            et = datetime.fromtimestamp(ts, timezone.utc)
+        close = et.replace(hour=16, minute=0, second=0, microsecond=0)
+        if et >= close:
+            close += timedelta(days=1)
+        while close.weekday() >= 5:
+            close += timedelta(days=1)
+        return close.timestamp()
+
+    def _news_shadow_insert(self, conn, rec: dict[str, Any]) -> int:
+        cur = conn.execute(
+            "INSERT INTO news_shadow(symbol,ticker,side,score,sentiment,trigger_ts,"
+            "entry_ref,tp,sl,vol_ratio,key_level,status,exit_ts,exit_price,ret_pct,"
+            "outcome,reason,equity,notional,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rec["symbol"], rec.get("ticker"), rec["side"], rec.get("score", 0),
+             rec.get("sentiment", 0), rec["trigger_ts"], rec.get("entry_ref"),
+             rec.get("tp"), rec.get("sl"), rec.get("vol_ratio"), rec.get("key_level"),
+             rec.get("status", "open"), rec.get("exit_ts"), rec.get("exit_price"),
+             rec.get("ret_pct"), rec.get("outcome"), rec.get("reason"),
+             rec.get("equity"), rec.get("notional"), rec.get("created_at", time.time())),
+        )
+        return int(cur.lastrowid or 0)
+
+    def _news_shadow_settle_row(self, row: dict[str, Any], now: float) -> bool:
+        """按 tp/sl 先到者，或 1h/4h/当日收盘分档结算；只写本地表。"""
+        trigger = float(row["trigger_ts"])
+        entry = float(row.get("entry_ref") or 0)
+        side = str(row.get("side") or "LONG").upper()
+        tp = float(row.get("tp") or 0)
+        sl = float(row.get("sl") or 0)
+        if entry <= 0 or tp <= 0 or sl <= 0:
+            return False
+        close_ts = self._news_shadow_us_close(trigger)
+        # 三档结算时点，先到先结：正常盘中 1h 先到，4h/收盘是停机后的兜底。
+        deadline = min(trigger + 3600, trigger + 4 * 3600, close_ts)
+        if deadline >= trigger + 4 * 3600:
+            tier = "4h"
+        elif deadline >= close_ts:
+            tier = "收盘"
+        else:
+            tier = "1h"
+        if now < trigger + 30:
+            return False
+        end = min(now, deadline)
+        ks: list[list] = []
+        try:
+            ks = self._gw("GET", "/fapi/v1/klines", {
+                "symbol": row["symbol"], "interval": "1m",
+                "startTime": int(trigger * 1000), "endTime": int(end * 1000),
+                "limit": 1000,
+            }, signed=False) or []
+        except Exception:  # noqa: BLE001
+            ks = []
+        deadline_ms = int(deadline * 1000)
+        trigger_ms = int(trigger * 1000) - 60_000
+        exit_ts = None
+        exit_price = None
+        reason = ""
+        for k in ks:
+            try:
+                bar_open = int(k[0])
+                if bar_open < trigger_ms or bar_open > deadline_ms:
+                    continue
+                high, low = float(k[2]), float(k[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if side == "LONG":
+                hit_sl, hit_tp = low <= sl, high >= tp
+            else:
+                hit_sl, hit_tp = high >= sl, low <= tp
+            if hit_sl and hit_tp:
+                # 同一根 K 线无法判断先后，按不利方向（先打止损）保守记账。
+                exit_price, reason = sl, "触及SL（同根先按止损保守记）"
+            elif hit_sl:
+                exit_price, reason = sl, "触及SL"
+            elif hit_tp:
+                exit_price, reason = tp, "触及TP"
+            if exit_price is not None:
+                exit_ts = bar_open / 1000.0
+                break
+        if exit_price is None:
+            if now < deadline:
+                return False
+            if ks:
+                in_range = [k for k in ks
+                            if trigger_ms <= int(k[0]) <= deadline_ms]
+                if in_range:
+                    exit_price = float(in_range[-1][4])
+                    exit_ts = deadline
+            if exit_price is None:
+                exit_price, exit_ts = entry, deadline
+                reason = f"到期结算({tier})：无K线数据，按入场价记平"
+            else:
+                reason = f"到期结算({tier})"
+        ret_pct = round((exit_price / entry - 1) * 100 * (1 if side == "LONG" else -1), 4)
+        outcome = "win" if ret_pct > 0.05 else ("lose" if ret_pct < -0.05 else "flat")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE news_shadow SET status='settled', exit_ts=?, exit_price=?,"
+                " ret_pct=?, outcome=?, reason=? WHERE id=? AND status='open'",
+                (exit_ts, round(exit_price, 8), ret_pct, outcome,
+                 (str(row.get("reason") or "") + "；" + reason)[:600], row["id"]),
+            )
+        return True
+
+    def _news_shadow_settle(self, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self._connect() as conn:
+            self._news_shadow_ddl(conn)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM news_shadow WHERE status='open' ORDER BY trigger_ts")]
+        done = 0
+        for row in rows:
+            try:
+                if self._news_shadow_settle_row(row, now):
+                    done += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return done
+
+    def news_shadow_scan(self, now: float | None = None) -> dict[str, Any]:
+        """触发检查：RTH + 新鲜报价 + 15m 放量 + 方向确认，全部满足才记一条。
+
+        SHADOW_ONLY 恒为 True；这里只 INSERT 本地 SQLite，没有任何下单分支。
+        """
+        if not SHADOW_ONLY:   # pragma: no cover - 防御性开关，正常不会进入
+            return {"triggered": 0, "settled": 0, "skipped": 0, "error": "shadow disabled"}
+        from .trading import us_ticker  # 延迟导入，避免循环依赖
+        now = time.time() if now is None else float(now)
+        settled = self._news_shadow_settle(now)
+        result = {"triggered": 0, "settled": settled, "skipped": 0, "checked": 0,
+                  "ts": now, "session": self._us_session(datetime.fromtimestamp(now, timezone.utc))}
+        # 休市不记录；但上面的结算照常跑（持仓可能跨到收盘后结算）。
+        if result["session"] != "rth":
+            result["reason"] = "非美股 RTH，不触发新 shadow"
+            return result
+        with self._connect() as conn:
+            self._news_shadow_ddl(conn)
+            symbols = [dict(r) for r in conn.execute(
+                "SELECT symbol,sector,bias,enabled FROM symbols"
+                " WHERE sector='新闻驱动' AND enabled=1 AND COALESCE(bias,0)<>0"
+                " ORDER BY symbol")]
+            recent = {r["symbol"]: float(r["trigger_ts"]) for r in conn.execute(
+                "SELECT symbol, MAX(trigger_ts) AS trigger_ts FROM news_shadow"
+                " WHERE status IN ('open','settled') AND trigger_ts > ? GROUP BY symbol",
+                (now - NEWS_SHADOW_DEDUP_SECONDS,))}
+        for sym in symbols:
+            symbol = str(sym["symbol"])
+            result["checked"] += 1
+            if symbol in EXCLUDED_SYMBOLS:
+                continue
+            if now - recent.get(symbol, 0.0) < NEWS_SHADOW_DEDUP_SECONDS:
+                continue
+            bias = int(sym.get("bias") or 0)
+            side = "LONG" if bias > 0 else "SHORT"
+            try:
+                close, raw = self._us_quote(symbol)
+                age = raw.get("age_minutes")
+                if close is None or age is None or float(age) > 15:
+                    continue
+                ks = self._klines(symbol, "15m", 40)
+                if len(ks) < 22:
+                    continue
+                closes = [float(k[4]) for k in ks]
+                highs = [float(k[2]) for k in ks]
+                lows = [float(k[3]) for k in ks]
+                vols = [float(k[7] or 0) for k in ks]
+                base = sum(vols[-21:-1]) / 20.0
+                vol_ratio = (vols[-1] / base) if base > 0 else 0.0
+                if vol_ratio < NEWS_SHADOW_VOL_MULT:
+                    continue
+                last_close = closes[-1]
+                prior = closes[-21:-1]
+                level = max(prior) if side == "LONG" else min(prior)
+                breakout = last_close > level if side == "LONG" else last_close < level
+                vwap_num = sum(((highs[i] + lows[i] + closes[i]) / 3.0) * vols[i]
+                               for i in range(len(ks) - 20, len(ks)))
+                vwap_den = sum(vols[-20:])
+                vwap = vwap_num / vwap_den if vwap_den > 0 else last_close
+                vwap_ok = last_close > vwap if side == "LONG" else last_close < vwap
+                if not breakout and not vwap_ok:
+                    continue
+                key_level = level if breakout else vwap
+                score, senti, score_note = self._news_shadow_score(symbol)
+                entry = round(last_close, 8)
+                tp = round(entry * (1 + NEWS_SHADOW_TP_PCT / 100 if side == "LONG"
+                                    else 1 - NEWS_SHADOW_TP_PCT / 100), 8)
+                sl = round(entry * (1 - NEWS_SHADOW_SL_PCT / 100 if side == "LONG"
+                                    else 1 + NEWS_SHADOW_SL_PCT / 100), 8)
+                equity = self._news_shadow_equity()
+                notional = round(equity * NEWS_SHADOW_NOTIONAL_PCT / 100, 2)
+                with self._connect() as conn:
+                    self._news_shadow_ddl(conn)
+                    open_rows = conn.execute(
+                        "SELECT COUNT(*) AS n, COALESCE(SUM(notional),0) AS used"
+                        " FROM news_shadow WHERE status='open'").fetchone()
+                    open_count = int(open_rows["n"] or 0)
+                    used = float(open_rows["used"] or 0)
+                    cap = equity * NEWS_SHADOW_TOTAL_PCT / 100
+                    parts = [
+                        f"RTH 报价年龄 {float(age):.1f}min",
+                        f"15m量比 {vol_ratio:.2f}x≥{NEWS_SHADOW_VOL_MULT:.0f}x",
+                        (f"突破20根最高收盘 {key_level:.4f}" if breakout
+                         else f"上穿VWAP {key_level:.4f}") if side == "LONG"
+                        else (f"跌破20根最低收盘 {key_level:.4f}" if breakout
+                              else f"下穿VWAP {key_level:.4f}"),
+                        f"评分 {score:.1f}/情绪 {senti:+d}",
+                        score_note,
+                        f"虚拟 notional {notional:.2f}U（权益 {equity:.2f}×"
+                        f"{NEWS_SHADOW_NOTIONAL_PCT:.0f}%，杠杆{NEWS_SHADOW_LEVERAGE}）",
+                    ]
+                    skip_why = ""
+                    if equity <= 0 or notional <= 0:
+                        skip_why = "权益不可用，无法计算虚拟 notional"
+                    elif open_count >= NEWS_SHADOW_MAX_OPEN:
+                        skip_why = f"同时 open {open_count} 条已达上限 {NEWS_SHADOW_MAX_OPEN}"
+                    elif used + notional > cap + 1e-9:
+                        skip_why = (f"open 合计 {used + notional:.2f}U 超过权益×"
+                                    f"{NEWS_SHADOW_TOTAL_PCT:.0f}%={cap:.2f}U")
+                    rec = {
+                        "symbol": symbol, "ticker": us_ticker(symbol),
+                        "side": side, "score": score, "sentiment": senti,
+                        "trigger_ts": now, "entry_ref": entry, "tp": tp, "sl": sl,
+                        "vol_ratio": round(vol_ratio, 2),
+                        "key_level": round(key_level, 8),
+                        "status": "skipped" if skip_why else "open",
+                        "reason": (f"跳过：{skip_why}；" if skip_why else "触发：")
+                                  + "；".join(p for p in parts if p)[:560],
+                        "equity": round(equity, 4), "notional": notional,
+                        "created_at": now,
+                    }
+                    self._news_shadow_insert(conn, rec)
+                if skip_why:
+                    result["skipped"] += 1
+                else:
+                    result["triggered"] += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return result
+
+    def news_shadow_report(self, limit: int = 20) -> dict[str, Any]:
+        """给 /api/public/pnl 用的只读汇总：统计 + 最近明细 + 累计走势。"""
+        with self._connect() as conn:
+            self._news_shadow_ddl(conn)
+            agg = conn.execute(
+                "SELECT COUNT(*) AS total,"
+                " SUM(CASE WHEN status='open' THEN 1 ELSE 0 END) AS open,"
+                " SUM(CASE WHEN status='settled' THEN 1 ELSE 0 END) AS settled,"
+                " SUM(CASE WHEN status='skipped' THEN 1 ELSE 0 END) AS skipped,"
+                " SUM(CASE WHEN status='settled' AND outcome='win' THEN 1 ELSE 0 END) AS wins,"
+                " AVG(CASE WHEN status='settled' THEN ret_pct END) AS avg_ret,"
+                " SUM(CASE WHEN status='settled' THEN ret_pct ELSE 0 END) AS total_ret,"
+                " MAX(COALESCE(exit_ts,trigger_ts)) AS updated"
+                " FROM news_shadow").fetchone()
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM news_shadow ORDER BY trigger_ts DESC, id DESC LIMIT ?",
+                (max(1, min(int(limit), 200)),))]
+            curve_rows = [dict(r) for r in conn.execute(
+                "SELECT trigger_ts,exit_ts,ret_pct,symbol,outcome FROM news_shadow"
+                " WHERE status='settled' ORDER BY COALESCE(exit_ts,trigger_ts), id")]
+        total = int(agg["total"] or 0)
+        settled = int(agg["settled"] or 0)
+        wins = int(agg["wins"] or 0)
+        for r in rows:
+            if r.get("status") == "open":
+                try:
+                    with self._connect() as conn:
+                        snap = conn.execute(
+                            "SELECT perp_last FROM snapshots WHERE symbol=?"
+                            " ORDER BY ts DESC LIMIT 1", (r["symbol"],)).fetchone()
+                    if snap and snap["perp_last"]:
+                        mark = float(snap["perp_last"])
+                        r["mark_price"] = round(mark, 8)
+                        entry = float(r.get("entry_ref") or 0)
+                        if entry > 0:
+                            r["ret_pct_live"] = round(
+                                (mark / entry - 1) * 100
+                                * (1 if r.get("side") == "LONG" else -1), 4)
+                except Exception:  # noqa: BLE001
+                    pass
+        curve, cum = [], 0.0
+        for r in curve_rows:
+            cum += float(r.get("ret_pct") or 0)
+            curve.append({"ts": float(r.get("exit_ts") or r.get("trigger_ts") or 0),
+                          "cum": round(cum, 4), "ret_pct": round(float(r.get("ret_pct") or 0), 4),
+                          "symbol": r.get("symbol"), "outcome": r.get("outcome")})
+        return {
+            "total": total, "open": int(agg["open"] or 0), "settled": settled,
+            "skipped": int(agg["skipped"] or 0),
+            "win_rate": round(wins / settled * 100, 1) if settled else 0.0,
+            "avg_ret_pct": round(float(agg["avg_ret"] or 0), 4) if settled else 0.0,
+            "total_ret_pct": round(float(agg["total_ret"] or 0), 4) if settled else 0.0,
+            "updated_at": float(agg["updated"] or time.time()),
+            "curve": curve, "latest": rows,
+        }
+
     # -- intraday strategy ---------------------------------------------
     def _klines(self, symbol: str, interval: str = "15m", limit: int = 60) -> list[list]:
         return self._gw("GET", "/fapi/v1/klines",
@@ -1166,3 +1598,201 @@ class ExtraMixin:
                 out.append({"symbol": symbol, "error": str(exc)[:200]})
         out.sort(key=lambda r: -abs(r.get("funding") or 0))
         return [c for c in out if "error" not in c]
+
+
+def shadow_selftest() -> int:
+    """新闻驱动 shadow 的离线 dry-run：临时 SQLite + 伪造 15m/1m K 线。
+
+    只写临时库，不碰 var/trading.db，不发任何交易请求。用于证明：
+    1) 放量 + 突破触发与打分；2) tp/sl 结算；3) 两条风控上限（open 数 / 合计 notional）。
+    """
+    import json as _json
+    import shutil
+    import tempfile
+
+    from .trading import TradingService
+
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="news-shadow-selftest-"))
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool, detail: Any = None) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    try:
+        svc = TradingService.__new__(TradingService)
+        svc.var_dir = tmp
+        svc.db_path = tmp / "trading.db"
+        svc._lock = __import__("threading").RLock()
+        svc._init_db()
+        with svc._connect() as conn:
+            svc._cand_ddl(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO symbols(symbol,sector,bias,enabled)"
+                " VALUES('TESTUSDT', '新闻驱动', 1, 1)")
+            for sym in ("TESTUSDT", "TEST2USDT", "TEST3USDT"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO candidates(ticker,symbol,name,sector,side,score,"
+                    "mentions,reason,status,created_at,updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (sym.removesuffix("USDT"), sym, sym, "新闻驱动", "LONG", 8.5, 3,
+                     "新闻提及 3 次；情绪 +3；离线自检", "adopted", 0, 0))
+
+        now = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc).timestamp()
+        entry = 103.0
+        equity = {"v": 1000.0}
+        bars: dict[tuple[str, str], list[list]] = {}
+
+        def mk15(symbol: str) -> list[list]:
+            out: list[list] = []
+            t0 = int((now - 22 * 900) * 1000)
+            for i in range(21):
+                c = 100.0 + (i % 5) * 0.05
+                out.append([t0 + i * 900_000, str(c), str(c + 0.2), str(c - 0.2),
+                            str(c), "1000", 0, "1000000"])
+            out.append([t0 + 21 * 900_000, "100.5", "103.2", "100.4", "103.0",
+                        "3500", 0, "3500000"])
+            return out
+
+        def mk1m(symbol: str, hit: str) -> list[list]:
+            out: list[list] = []
+            for i in range(90):
+                t = int(now * 1000 + i * 60_000)
+                if hit == "tp":
+                    c = entry * (1 + 0.002 * (i + 1))
+                    h = entry * 1.021 if i == 5 else c * 1.0005
+                    low = entry * 0.999
+                elif hit == "sl":
+                    c = entry * (1 - 0.002 * (i + 1))
+                    low = entry * 0.984 if i == 5 else c * 0.9995
+                    h = entry * 1.001
+                else:
+                    c = entry * (1 + 0.0001 * ((i % 3) - 1))
+                    h, low = c * 1.0005, c * 0.9995
+                out.append([t, str(c), str(h), str(low), str(c), "10", 0, "1000"])
+            return out
+
+        for sym in ("TESTUSDT", "TEST2USDT", "TEST3USDT"):
+            bars[(sym, "15m")] = mk15(sym)
+            bars[(sym, "1m")] = mk1m(sym, "tp")
+
+        def fake_gw(method, path, params=None, signed=False, confirm=False):
+            p = params or {}
+            if path == "/fapi/v1/klines":
+                return bars.get((p.get("symbol"), p.get("interval")), [])
+            return {}
+
+        svc._gw = fake_gw
+        svc.account = lambda: {"totalMarginBalance": equity["v"]}
+        svc._us_quote = lambda symbol: (entry, {"age_minutes": 2.0})
+        svc._us_session = lambda now=None: "rth"
+
+        # 1) 触发 + 打分
+        res = svc.news_shadow_scan(now=now)
+        with svc._connect() as conn:
+            row = dict(conn.execute(
+                "SELECT * FROM news_shadow WHERE symbol='TESTUSDT'"
+                " ORDER BY id DESC LIMIT 1").fetchone())
+        check("触发写入 open", row["status"] == "open", {"status": row["status"]})
+        check("方向 LONG", row["side"] == "LONG", {"side": row["side"]})
+        check("15m 放量 3.5x", abs(float(row["vol_ratio"]) - 3.5) < 0.01,
+              {"vol_ratio": row["vol_ratio"]})
+        check("打分 8.5 / 情绪 +3",
+              float(row["score"]) == 8.5 and int(row["sentiment"]) == 3,
+              {"score": row["score"], "sentiment": row["sentiment"]})
+        check("虚拟 notional = 权益×2%", abs(float(row["notional"]) - 20.0) < 0.01,
+              {"notional": row["notional"], "equity": row["equity"]})
+        check("TP/SL 2%/1.5%",
+              abs(float(row["tp"]) - entry * 1.02) < 1e-6
+              and abs(float(row["sl"]) - entry * 0.985) < 1e-6,
+              {"tp": row["tp"], "sl": row["sl"]})
+
+        # 2) tp 结算
+        svc._gw = fake_gw
+        settled = svc._news_shadow_settle(now=now + 1200)
+        with svc._connect() as conn:
+            row = dict(conn.execute(
+                "SELECT * FROM news_shadow WHERE symbol='TESTUSDT'").fetchone())
+        check("tp 结算 settled", row["status"] == "settled",
+              {"status": row["status"], "settled_n": settled})
+        check("tp 出场价=入场×1.02", abs(float(row["exit_price"]) - entry * 1.02) < 1e-6,
+              {"exit_price": row["exit_price"]})
+        check("tp ret=+2.0% / win",
+              abs(float(row["ret_pct"]) - 2.0) < 0.01 and row["outcome"] == "win",
+              {"ret_pct": row["ret_pct"], "outcome": row["outcome"]})
+
+        # 3) sl 结算
+        with svc._connect() as conn:
+            svc._news_shadow_ddl(conn)
+            svc._news_shadow_insert(conn, {
+                "symbol": "TEST2USDT", "ticker": "TEST2", "side": "LONG",
+                "score": 8.5, "sentiment": 3, "trigger_ts": now,
+                "entry_ref": entry, "tp": entry * 1.02, "sl": entry * 0.985,
+                "vol_ratio": 3.5, "key_level": 100.2, "status": "open",
+                "reason": "离线自检：sl 用例",
+            })
+        bars[("TEST2USDT", "1m")] = mk1m("TEST2USDT", "sl")
+        svc._news_shadow_settle(now=now + 1200)
+        with svc._connect() as conn:
+            row2 = dict(conn.execute(
+                "SELECT * FROM news_shadow WHERE symbol='TEST2USDT'").fetchone())
+        check("sl 结算 ret=-1.5% / lose",
+              row2["status"] == "settled" and row2["outcome"] == "lose"
+              and abs(float(row2["ret_pct"]) + 1.5) < 0.01,
+              {"status": row2["status"], "ret_pct": row2["ret_pct"],
+               "outcome": row2["outcome"]})
+
+        # 4) 风控：open 条数上限（2 条）
+        with svc._connect() as conn:
+            conn.execute("DELETE FROM news_shadow")
+            for sym in ("TEST2USDT", "TEST3USDT"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO symbols(symbol,sector,bias,enabled)"
+                    " VALUES(?, '新闻驱动', 1, 1)", (sym,))
+            for i in range(2):
+                svc._news_shadow_insert(conn, {
+                    "symbol": f"HOLD{i}USDT", "ticker": f"HOLD{i}", "side": "LONG",
+                    "score": 1, "sentiment": 0, "trigger_ts": now,
+                    "entry_ref": entry, "tp": entry * 1.02, "sl": entry * 0.985,
+                    "vol_ratio": 3.5, "key_level": 100.2, "status": "open",
+                    "notional": 20.0, "equity": 1000.0, "reason": "占位",
+                })
+        bars[("TEST3USDT", "1m")] = mk1m("TEST3USDT", "flat")
+        svc.news_shadow_scan(now=now + 60)
+        with svc._connect() as conn:
+            row3 = dict(conn.execute(
+                "SELECT * FROM news_shadow WHERE symbol='TEST3USDT'"
+                " ORDER BY id DESC LIMIT 1").fetchone())
+        check("open 数达 2 条记 skipped",
+              row3["status"] == "skipped" and "上限" in str(row3["reason"]),
+              {"status": row3["status"], "reason": row3["reason"][:120]})
+
+        # 5) 风控：合计 notional ≤ 权益×5%
+        with svc._connect() as conn:
+            conn.execute("DELETE FROM news_shadow")
+            svc._news_shadow_insert(conn, {
+                "symbol": "HOLDXUSDT", "ticker": "HOLDX", "side": "LONG",
+                "score": 1, "sentiment": 0, "trigger_ts": now,
+                "entry_ref": entry, "tp": entry * 1.02, "sl": entry * 0.985,
+                "vol_ratio": 3.5, "key_level": 100.2, "status": "open",
+                "notional": 45.0, "equity": 1000.0, "reason": "占位",
+            })
+        svc.news_shadow_scan(now=now + 60)
+        with svc._connect() as conn:
+            cap_rows = [dict(r) for r in conn.execute(
+                "SELECT symbol,status,reason FROM news_shadow WHERE status='skipped'")]
+        cap_ok = any(r["symbol"] == "TEST3USDT" and "5%" in str(r["reason"])
+                     for r in cap_rows)
+        check("合计 notional 超 5% 记 skipped", cap_ok,
+              {"skipped": [(r["symbol"], str(r["reason"])[:80]) for r in cap_rows]})
+
+        check("SHADOW_ONLY 常量", SHADOW_ONLY is True, {"SHADOW_ONLY": SHADOW_ONLY})
+        ok = all(c["ok"] for c in checks)
+        print(_json.dumps({"ok": ok, "mode": "dry-run/temp-sqlite", "checks": checks},
+                          ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":  # 允许 `python -m ...` 之外的直接自检入口
+    raise SystemExit(shadow_selftest())

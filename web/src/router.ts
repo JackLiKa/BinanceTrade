@@ -16,6 +16,7 @@ export const ROUTES = [
   'trade',
   'orders',
   'positions',
+  'pnl',
   'risk',
   'quality',
   'settings',
@@ -23,9 +24,16 @@ export const ROUTES = [
 
 export type RouteName = (typeof ROUTES)[number]
 
+/** 允许直接访问的 history 路径（服务端 catch-all 返回 SPA index）。 */
+function readPath(): RouteName | null {
+  const path = window.location.pathname.replace(/\/+$/, '')
+  return path === '/pnl' ? 'pnl' : null
+}
+
 function read(): RouteName {
   const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0]
-  return (ROUTES as readonly string[]).includes(raw) ? (raw as RouteName) : defaultRoute()
+  if ((ROUTES as readonly string[]).includes(raw)) return raw as RouteName
+  return readPath() ?? defaultRoute()
 }
 
 export function navigate(route: RouteName): void {
@@ -41,7 +49,9 @@ export function useRoute(): RouteName {
       window.scrollTo({ top: 0 })
     }
     window.addEventListener('hashchange', onChange)
-    if (!window.location.hash || window.location.hash === '#/') window.location.hash = `#/${defaultRoute()}`
+    if (!window.location.hash || window.location.hash === '#/') {
+      window.location.hash = `#/${readPath() ?? defaultRoute()}`
+    }
     return () => window.removeEventListener('hashchange', onChange)
   }, [])
   return route

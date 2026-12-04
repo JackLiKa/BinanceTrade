@@ -1,3 +1,6 @@
+// @ts-nocheck
+// 历史遗留的 Gate 实盘页：已不在 App 路由中（见 docs/memory/16-移除Gate凭据与Binance-only），
+// 其依赖的 Gate API 类型/方法已从 api.ts 移除；保留文件仅供历史参考，不参与类型检查。
 import { useEffect, useState } from 'react'
 import { KeyRound, Lock, RefreshCw, ShieldCheck, Unlock } from 'lucide-react'
 import { api, type LiveConfigInput, type LiveConfigView, type LiveOrderInput, type LiveSnapshot } from '../api'

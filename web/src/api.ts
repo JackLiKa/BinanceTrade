@@ -738,6 +738,139 @@ function json(body: unknown): RequestInit {
   return { method: 'POST', body: JSON.stringify(body) }
 }
 
+// -- 历史盈亏（/api/public/pnl，只读公开） --------------------------------
+
+export interface PnlSummary {
+  trades: number
+  wins: number
+  losses: number
+  flat: number
+  win_rate: number
+  net: number
+  gross: number
+  fees: number
+  funding: number
+  cost_pct: number
+  avg_win: number
+  avg_loss: number
+  best: number
+  worst: number
+  profit_factor: number
+  expectancy: number
+  avg_roi_pct: number
+  avg_hold_min: number
+  avg_margin: number
+  max_dd: number
+  max_dd_pct: number
+  sharpe_daily: number
+  days_count: number
+  first_ts: number
+  last_ts: number
+}
+
+export interface PnlCurvePoint {
+  ts: number
+  cum: number
+  pnl: number
+  dd: number
+}
+
+export interface PnlWalletPoint {
+  ts: number
+  wallet: number
+  upnl: number
+  equity: number
+}
+
+export interface PnlDailyPoint {
+  date: string
+  pnl: number
+  trades: number
+  win_rate: number
+  cum: number
+}
+
+/** by_symbol / by_kind / by_side / by_exit 共用的分组结构。 */
+export interface PnlGroupRow {
+  key: string
+  trades: number
+  win_rate: number
+  net: number
+  gross: number
+  cost: number
+  avg_net: number
+  avg_roi_pct: number
+  avg_hold_min: number
+  best: number
+  worst: number
+}
+
+export interface PnlHoldingRow {
+  label: string
+  trades: number
+  net: number
+  win_rate: number
+  avg_net?: number
+}
+
+export interface PnlTrade {
+  id: number | null
+  symbol: string
+  side: string
+  qty: number
+  entry_ts: number
+  entry: number
+  exit_ts: number
+  exit: number
+  gross: number
+  fees: number
+  funding: number
+  net: number
+  roi_pct: number
+  exit_reason: string
+  hold_min: number
+  margin: number
+  notional: number
+  kind: string
+  slippage_bps: number
+  signal_id: number | null
+  source: string
+}
+
+export interface PnlShadowReport {
+  total: number
+  open: number
+  settled: number
+  skipped: number
+  win_rate: number
+  avg_ret_pct: number
+  total_ret_pct: number
+  updated_at: number
+  curve: Array<{ ts: number; cum: number }>
+  latest: Array<Record<string, unknown>>
+  error?: string
+}
+
+export interface PnlReport {
+  ts: number
+  generated_at: string
+  filters: { days: number; symbol: string | null; kind: string | null; side: string | null }
+  kinds: string[]
+  summary: PnlSummary
+  curve: PnlCurvePoint[]
+  wallet: PnlWalletPoint[]
+  daily: PnlDailyPoint[]
+  by_symbol: PnlGroupRow[]
+  by_kind: PnlGroupRow[]
+  by_side: PnlGroupRow[]
+  by_exit: PnlGroupRow[]
+  holding: PnlHoldingRow[]
+  open: Array<Record<string, unknown>>
+  trades: PnlTrade[]
+  total: number
+  shadow?: PnlShadowReport
+}
+
 export const api = {
   health: () => request<{ status: string; version: string; uptime_s: number }>('/api/health'),
 
@@ -903,6 +1036,16 @@ export const api = {
   tradeSymbols: () => request<Record<string, unknown>[]>('/api/trade/symbols'),
   tradeUpdateSymbol: (body: Record<string, unknown>) => request<Record<string, unknown>>('/api/trade/symbols', json(body)),
   tradeEquity: (hours = 72) => request<Record<string, unknown>[]>(`/api/trade/equity?hours=${hours}`),
+
+  pnl: (params: { days?: number; symbol?: string; kind?: string; side?: string } = {}) => {
+    const search = new URLSearchParams()
+    if (params.days) search.set('days', String(params.days))
+    if (params.symbol) search.set('symbol', params.symbol)
+    if (params.kind) search.set('kind', params.kind)
+    if (params.side) search.set('side', params.side)
+    const qs = search.toString()
+    return request<PnlReport>(`/api/public/pnl${qs ? `?${qs}` : ''}`)
+  },
 
   binanceHealth: () =>
     request<{ ok: boolean; node_url: string; health: BinanceNodeHealth }>('/api/binance/health'),

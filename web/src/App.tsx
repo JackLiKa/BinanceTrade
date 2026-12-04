@@ -17,6 +17,7 @@ import { PairsPortfolioPage } from './pages/PairsPortfolio'
 import { TradePage } from './pages/Trade'
 import { Orders } from './pages/Orders'
 import { Positions } from './pages/Positions'
+import { Pnl } from './pages/Pnl'
 import { Risk } from './pages/Risk'
 import { Quality } from './pages/Quality'
 import { Settings } from './pages/Settings'
@@ -72,6 +73,8 @@ function Shell() {
       <Orders />
     ) : route === 'positions' ? (
       <Positions />
+    ) : route === 'pnl' ? (
+      <Pnl />
     ) : route === 'risk' ? (
       <Risk />
     ) : route === 'quality' ? (

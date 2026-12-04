@@ -23,3 +23,10 @@ apk/build/gen/
 .env.bak*
 *.bak.*
 *.log
+
+# apk-native build outputs / signing key
+apk-native/build/
+apk-native/*.jks
+apk-native/*.apk
+apk-native/*.idsig
+.backups/

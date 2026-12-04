@@ -12,6 +12,7 @@ import asyncio
 import hmac
 import logging
 import os
+import pathlib
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
@@ -1122,13 +1123,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise admin_http(exc) from exc
         return {"ok": True}
 
-    @app.get("/admin", include_in_schema=False)
-    async def admin_page() -> FileResponse:
-        page = settings.web_dir / "admin" / "index.html"
-        if not page.is_file():
-            raise HTTPException(status_code=404, detail="admin console not built")
-        return FileResponse(page, headers={"Cache-Control": "no-store"})
-
     # -- live paper trading ------------------------------------------------
 
     @app.get("/api/paper", dependencies=guarded)
@@ -1386,6 +1380,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def public_snapshot() -> dict[str, Any]:
         """只读公开快照：内容与看板一致，免令牌，便于外部页面实时拉取。"""
         resp = JSONResponse(await asyncio.to_thread(trade_or_503().dashboard_snapshot))
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/api/public/pnl", tags=["public"])
+    async def public_pnl(days: int = Query(0, ge=0, le=3650),
+                         symbol: str | None = None, kind: str | None = None,
+                         side: str | None = None, limit: int = Query(2000, ge=1, le=5000)) -> Response:
+        """公开只读：历史成交盈亏全景（曲线/回撤/分布/明细），供 /pnl SPA 使用。"""
+        svc = trade_or_503()
+        data = await asyncio.to_thread(
+            svc.pnl_report, days=days, symbol=symbol, kind=kind, side=side, limit=limit)
+        # 新闻驱动 shadow（只记录，不下单）：独立字段，保持现有 pnl 字段语义不变。
+        try:
+            data["shadow"] = await asyncio.to_thread(svc.news_shadow_report, 20)
+        except Exception as exc:  # noqa: BLE001
+            data["shadow"] = {
+                "total": 0, "open": 0, "settled": 0, "win_rate": 0.0,
+                "avg_ret_pct": 0.0, "total_ret_pct": 0.0,
+                "updated_at": time.time(), "curve": [], "latest": [],
+                "error": str(exc)[:200],
+            }
+        resp = JSONResponse(data)
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -1705,6 +1722,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def trade_news() -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503().news_stats)
 
+    @app.get("/api/trade/news/llm/status", dependencies=guarded)
+    async def trade_news_llm_status() -> dict[str, Any]:
+        from . import llm_news
+        return await asyncio.to_thread(llm_news.status)
+
+    @app.get("/api/trade/news/llm/recent", dependencies=guarded)
+    async def trade_news_llm_recent(limit: int = Query(30, ge=1, le=200)) -> list[dict[str, Any]]:
+        from . import llm_news
+        svc = trade_or_503()
+        return await asyncio.to_thread(llm_news.recent, svc.db_path, limit)
+
+    @app.post("/api/trade/news/llm/backfill", dependencies=guarded)
+    async def trade_news_llm_backfill(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        from . import llm_news
+        from .trading_extra import KEYWORDS
+        svc = trade_or_503()
+        body = payload or {}
+        limit = int(body.get("limit") or 40)
+        hours = int(body.get("hours") or 48)
+        queued = await asyncio.to_thread(llm_news.backfill, svc.db_path,
+                                        list(KEYWORDS.keys()), limit, hours)
+        return {"queued": queued}
+
     @app.get("/api/trade/symbols", dependencies=guarded)
     async def trade_symbols() -> list[dict[str, Any]]:
         return await asyncio.to_thread(trade_or_503().symbols)
@@ -1986,9 +2026,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """根路径：手机 UA 直接跳手机版，避免 APK WebView 先渲染桌面版再跳转。"""
         ua = (request.headers.get("user-agent") or "").lower()
         if any(k in ua for k in ("android", "iphone", "ipad", "mobile")):
+            # 直接直出手机版，省掉一次 302 往返（隧道下约 1.5s）
+            mob = LIVE_DIR / "m.html"
+            if mob.is_file():
+                return FileResponse(mob, media_type="text/html",
+                                    headers={"Cache-Control": "no-store"})
             return RedirectResponse("/m.html", status_code=302,
                                     headers={"Cache-Control": "no-store"})
-        board = settings.web_dir / "dashboard.html"
+        board = LIVE_DIR / "dashboard.html"
+        if not board.is_file():
+            board = settings.web_dir / "dashboard.html"
         if board.is_file():
             return FileResponse(board, headers={"Cache-Control": "no-store"})
         index = settings.web_dir / "index.html"
@@ -1996,9 +2043,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return FileResponse(index, headers={"Cache-Control": "no-cache"})
         return JSONResponse({"detail": "看板尚未生成"}, status_code=503)
 
+    # 看板类页面统一从 trading 目录直出（生成器写这里），
+    # 避免 web/dist 里的历史副本在不同入口显示出不同版本。
+    LIVE_DIR = pathlib.Path("/home/wmac/astrbot/data/trading")
+    LIVE_PAGES = ("dashboard", "m", "candidates", "reviews", "reports")
+
+    @app.get("/{page_name}.html", include_in_schema=False)
+    async def live_page(page_name: str) -> Response:
+        # 历史盈亏已迁到 React SPA（/pnl），不再直出旧静态 pnl.html。
+        # 旧书签统一 302 到 SPA，避免继续命中 trading/pnl.html。
+        if page_name == "pnl":
+            return RedirectResponse("/pnl", status_code=302,
+                                    headers={"Cache-Control": "no-store"})
+        if page_name in LIVE_PAGES:
+            page = LIVE_DIR / f"{page_name}.html"
+            if page.is_file():
+                return FileResponse(page, media_type="text/html",
+                                    headers={"Cache-Control": "no-store"})
+        # 其他静态 html（登录页、旧页面等）继续走 web/dist
+        fallback = settings.web_dir / f"{page_name}.html"
+        if fallback.is_file():
+            return FileResponse(fallback, media_type="text/html",
+                                headers={"Cache-Control": "no-cache"})
+        raise HTTPException(status_code=404, detail="not found")
+
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str) -> Response:
         if path == "api" or path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="not found")
+        # 废弃后台：/admin 及其目录产物（web/dist/admin）不再对外暴露。
+        # 这里显式 404，避免 catch-all 把目录 index.html 直接当静态页返回。
+        if path == "admin" or path.startswith("admin/"):
             raise HTTPException(status_code=404, detail="not found")
         if path:
             target = (web_root / path).resolve()

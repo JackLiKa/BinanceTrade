@@ -92,7 +92,7 @@ echo "== resources"
   --version-name "$VERSION_NAME"
 
 echo "== compile"
-"$JAVAC" --release 17 -encoding UTF-8 -Xlint:-options -classpath "$PLATFORM" -d "$OUT/classes" \
+"$JAVAC" --release "${JAVA_RELEASE:-17}" -encoding UTF-8 -Xlint:-options -classpath "$PLATFORM" -d "$OUT/classes" \
   $(find "$HERE/src" "$OUT/gen" -name '*.java')
 
 echo "== dex"

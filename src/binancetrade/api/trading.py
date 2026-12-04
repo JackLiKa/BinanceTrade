@@ -21,7 +21,8 @@ from typing import Any
 import httpx
 
 from .binance_node import BinanceNodeClient, BinanceNodeError
-from .trading_extra import ExtraMixin, session_mode
+from .pnl import PnlMixin
+from .trading_extra import EXCLUDED_SYMBOLS, ExtraMixin, session_mode
 from .trading_sync import SyncMixin
 
 SECTOR_DEFAULT: dict[str, tuple[list[str], int]] = {
@@ -56,7 +57,7 @@ SECTOR_GAP_REL_MIN = 3.0        # 动量腿要求的 20 日相对强度
 MAX_SPREAD_PCT = 0.15      # 买卖价差超过 0.15% 直接不做（点差成本吃掉边际）
 SESSION_EXTRA_THRESHOLD = {"rth": 0.0, "pre": 0.6, "post": 0.6, "closed": 1.0}
 RV_PAIRS = [
-    ("MUUSDT", "WDCUSDT"), ("WDCUSDT", "STXUSDT"), ("MUUSDT", "SNDKUSDT"),
+    ("MUUSDT", "WDCUSDT"), ("MUUSDT", "SNDKUSDT"),
     ("NVDAUSDT", "AMDUSDT"), ("AMDUSDT", "TSMUSDT"),
     ("ETNUSDT", "VRTUSDT"), ("GEVUSDT", "VRTUSDT"),
     ("COINUSDT", "HOODUSDT"), ("ORCLUSDT", "PLTRUSDT"),
@@ -125,6 +126,17 @@ SL_PCT = 1.5
 RISK_SL_FLOOR_PCT = 1.0
 RISK_REASON = "单日亏损超过权益20%：只平不开"
 US_QUOTE_URL = "https://qt.gtimg.cn/q=us{code}"
+# 币安合约符号 → 美股正股代码的显式覆盖。
+# STXXUSDT 是希捷科技 TradFi 永续，行情源必须查 STX 正股；
+# 而 qt.gtimg.cn 的 usSTXX 是「2 倍做多希捷 ETF」，绝不能拿来算基差。
+US_TICKER_OVERRIDE = {"STXXUSDT": "STX"}
+
+
+def us_ticker(symbol: str) -> str:
+    """合约符号转美股代码：命中覆盖表用覆盖值，否则沿用去掉 USDT 的旧行为。"""
+    return US_TICKER_OVERRIDE.get(symbol, symbol.removesuffix("USDT"))
+
+
 DDL = """
 CREATE TABLE IF NOT EXISTS symbols (
   symbol TEXT PRIMARY KEY, sector TEXT NOT NULL, bias INTEGER NOT NULL DEFAULT 0,
@@ -220,7 +232,7 @@ def _iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts or time.time(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class TradingService(ExtraMixin, SyncMixin):
+class TradingService(PnlMixin, ExtraMixin, SyncMixin):
     def __init__(self, node: BinanceNodeClient, var_dir: Path) -> None:
         self.node = node
         self.var_dir = Path(var_dir)
@@ -266,6 +278,11 @@ class TradingService(ExtraMixin, SyncMixin):
             for statement in (
                 "ALTER TABLE trades ADD COLUMN source_signal_id INTEGER",
                 "ALTER TABLE trades ADD COLUMN source TEXT",
+                "ALTER TABLE trades ADD COLUMN kind TEXT",
+                "ALTER TABLE trades ADD COLUMN fees REAL",
+                "ALTER TABLE trades ADD COLUMN funding_cost REAL",
+                "ALTER TABLE trades ADD COLUMN pnl_net REAL",
+                "ALTER TABLE trades ADD COLUMN slippage_bps REAL",
                 "ALTER TABLE runs ADD COLUMN skipped_json TEXT",
                 "ALTER TABLE symbols ADD COLUMN tp_pct REAL NOT NULL DEFAULT 2.0",
                 "ALTER TABLE symbols ADD COLUMN sl_pct REAL NOT NULL DEFAULT 1.5",
@@ -393,7 +410,10 @@ class TradingService(ExtraMixin, SyncMixin):
 
     # -- market data -----------------------------------------------------
     def _us_quote(self, symbol: str) -> tuple[float | None, dict[str, Any]]:
-        code = symbol.removesuffix("USDT")
+        # 明确排除的标的不查美股行情：STXUSDT 是 Stacks 代币，去掉 USDT 会误取希捷 STX。
+        if symbol in EXCLUDED_SYMBOLS:
+            return None, {"error": f"EXCLUDED: {EXCLUDED_SYMBOLS[symbol]}"}
+        code = us_ticker(symbol)
         try:
             response = httpx.get(US_QUOTE_URL.format(code=code), timeout=10)
             response.raise_for_status()
@@ -468,9 +488,10 @@ class TradingService(ExtraMixin, SyncMixin):
         high_basis_exempt = bool(
             basis is not None and abs(basis) >= HIGH_BASIS_PCT
             and volume >= HIGH_BASIS_MIN_VOLUME)
+        thin_ok = bool(symbol in THIN_SYMBOLS and volume >= THIN_VOLUME_MIN)
         triggered = int(
             basis is not None and abs(basis) >= threshold
-            and (volume >= VOLUME_MIN or high_basis_exempt)
+            and (volume >= VOLUME_MIN or high_basis_exempt or thin_ok)
             and session != "closed"
         )
         reason = None
@@ -911,15 +932,45 @@ class TradingService(ExtraMixin, SyncMixin):
     _SNAP_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
     SNAPSHOT_TTL = 5.0   # 秒，短缓存避免外部高频轮询打爆币安接口
 
+    _SNAP_LOCK = threading.Lock()
+
     def dashboard_snapshot(self, trade_limit: int = 8, signal_limit: int = 12,
                            news_limit: int = 3) -> dict[str, Any]:
+        """stale-while-revalidate：命中后立刻返回旧数据，过期的部分后台刷新。
+
+        以前 TTL 到期后请求要同步等币安 3 次往返（实测 3 秒），页面 5 秒轮询
+        几乎每次都在等；现在只有服务刚启动的第一次会等，之后都是毫秒级。
+        """
         cached = self._SNAP_CACHE
-        if cached["data"] is not None and time.time() - cached["ts"] < self.SNAPSHOT_TTL:
-            return cached["data"]
-        ov = self.overview()
-        pos_out = []
+        data = cached.get("data")
+        if data is not None:
+            if time.time() - cached.get("ts", 0.0) >= self.SNAPSHOT_TTL:
+                self._kick_snapshot_refresh(trade_limit, signal_limit, news_limit)
+            return data
+        return self._build_snapshot(trade_limit, signal_limit, news_limit)
+
+    def _kick_snapshot_refresh(self, trade_limit: int, signal_limit: int,
+                               news_limit: int) -> None:
+        if not self._SNAP_LOCK.acquire(blocking=False):
+            return  # 已有一轮在刷新，别叠加
+        def _work() -> None:
+            try:
+                self._build_snapshot(trade_limit, signal_limit, news_limit)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._SNAP_LOCK.release()
+        threading.Thread(target=_work, name="snap-refresh", daemon=True).start()
+
+    def _build_snapshot(self, trade_limit: int = 8, signal_limit: int = 12,
+                        news_limit: int = 3) -> dict[str, Any]:
+        # 三次币安读取只做一次，overview 复用同一批结果（原来重复读 5 次）
+        account = self.account()
         algos = self.open_algo_orders()
-        for p in self.positions():
+        position_rows = self.positions()
+        ov = self.overview(account=account, positions=position_rows, algos=algos)
+        pos_out = []
+        for p in position_rows:
             symbol = str(p.get("symbol"))
             side = str(p.get("positionSide") or "")
             amt = abs(_num(p.get("positionAmt"), 0.0) or 0.0)
@@ -970,8 +1021,8 @@ class TradingService(ExtraMixin, SyncMixin):
             "legs": self.stats_legs(30).get("legs", []),
             "news": self.news_recent(news_limit),
             "equity_curve": curve,
-            "algos": self._algo_view(),
-            "plan": self._plan_rows(),
+            "algos": self._algo_view(positions=position_rows, algos=algos),
+            "plan": self._plan_rows(account=account),
             "last_run": self._last_run_info(),
             # 规则随接口下发，页面不再写死数字（改配置页面自动跟着变）
             "rules": {
@@ -1421,7 +1472,8 @@ class TradingService(ExtraMixin, SyncMixin):
                  json.dumps(detail, ensure_ascii=False)))
         return detail
 
-    def _plan_rows(self, limit: int = 6) -> list[dict[str, Any]]:
+    def _plan_rows(self, limit: int = 6,
+                   account: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """按最新一次扫描给出可直接下单的计划（不含下单动作）。"""
         with self._connect() as conn:
             last_ts = conn.execute("SELECT MAX(ts) FROM signals").fetchone()[0]
@@ -1441,7 +1493,7 @@ class TradingService(ExtraMixin, SyncMixin):
                     " AND symbol NOT IN (SELECT symbol FROM snapshots WHERE ts = ?)"
                     " GROUP BY symbol HAVING ts = MAX(ts)", (last_ts,)):
                 marks.setdefault(r["symbol"], r["perp_last"])
-        account = self.account()
+        account = self.account() if account is None else account
         equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
         out = []
         for r in rows:
@@ -1497,12 +1549,15 @@ class TradingService(ExtraMixin, SyncMixin):
         type(self)._BTC_CACHE["ts"] = (time.time(), val)
         return val
 
-    def _algo_view(self) -> list[dict[str, Any]]:
-        """把交易所的算法单整理成看板可用字段。"""
+    def _algo_view(self, positions: list[dict[str, Any]] | None = None,
+                   algos: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """把交易所的算法单整理成看板可用字段（可复用已有读取结果）。"""
+        positions = self.positions() if positions is None else positions
+        algos = self.open_algo_orders() if algos is None else algos
         marks = {str(p.get("symbol")): _num(p.get("markPrice"), 0.0)
-                 for p in self.positions()}
+                 for p in positions}
         out = []
-        for a in (self.open_algo_orders() or []):
+        for a in (algos or []):
             sym = str(a.get("symbol") or "")
             typ = str(a.get("orderType") or a.get("type") or "")
             kind = "止损" if typ == "STOP_MARKET" else ("止盈" if typ == "TAKE_PROFIT_MARKET" else typ)
@@ -1944,7 +1999,8 @@ class TradingService(ExtraMixin, SyncMixin):
             if held_thin and symbol not in held_thin:
                 reasons.append(f"薄盘仓位已达上限 1 只（{','.join(held_thin)}）")
 
-        # 摩擦控制（2026-12-04）：止盈后 15 分钟不追、同标的当日最多 3 次、当日净亏达 2 倍预算就停手
+        equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
+        # 摩擦控制（2026-12-04）：止盈后 15 分钟不追、同标的 24h 亏损 3 笔停手、总次数 8 笔硬上限、当日净亏达 2 倍预算就停手
         try:
             day_start = time.time() - 24 * 3600
             with self._connect() as conn:
@@ -1960,9 +2016,18 @@ class TradingService(ExtraMixin, SyncMixin):
                     "SELECT COUNT(*) c, COALESCE(SUM(pnl_net),0) p FROM trades"
                     " WHERE symbol=? AND (entry_ts > ? OR exit_ts > ?)",
                     (symbol, day_start, day_start)).fetchone()
-            if cnt and int(cnt["c"]) >= 3:
+                loss = conn.execute(
+                    "SELECT COUNT(*) c FROM trades"
+                    " WHERE symbol=? AND exit_ts IS NOT NULL AND exit_ts > ?"
+                    " AND pnl_net < 0 AND COALESCE(kind,'') NOT IN ('bug','external')",
+                    (symbol, day_start)).fetchone()
+            loss_cnt = int(loss["c"]) if loss else 0
+            if loss_cnt >= 3:
+                snapshot["checks"]["daily_loss_count"] = f"24h 已亏损 {loss_cnt} 笔"
+                return False, [f"当日该标的已亏损 {loss_cnt} 次（上限 3），不再开新仓"], snapshot
+            if cnt and int(cnt["c"]) >= 8:
                 snapshot["checks"]["daily_count"] = f"24h 已开 {cnt['c']} 次"
-                return False, [f"当日该标的已交易 {cnt['c']} 次（上限 3），不再开新仓"], snapshot
+                return False, [f"当日该标的已开 {cnt['c']} 次（硬上限），不再开新仓"], snapshot
             if cnt and float(cnt["p"]) <= -2 * (equity * RISK_PER_TRADE_PCT / 100):
                 snapshot["checks"]["daily_loss"] = round(float(cnt["p"]), 3)
                 return False, [f"该标的 24h 净亏 {cnt['p']:+.2f} U，已达 2 倍风险预算，当日停手"], snapshot
@@ -1987,7 +2052,6 @@ class TradingService(ExtraMixin, SyncMixin):
             snapshot["checks"]["extreme_mode"] = extreme
             return False, [extreme], snapshot
 
-        equity = _num(account.get("totalMarginBalance"), 0.0) or 0.0
         available = _num(account.get("availableBalance"), 0.0) or 0.0
         # 与 _open 共用同一定仓口径（FIX-20261204-01）：快照里记的名义必须等于实际下单名义
         plan = _size_plan(equity, float(candidate.get("sl_pct") or SL_PCT))
@@ -2796,10 +2860,12 @@ class TradingService(ExtraMixin, SyncMixin):
             )
 
     # -- read models -----------------------------------------------------
-    def overview(self) -> dict[str, Any]:
-        account = self.account()
-        positions = self.positions()
-        algos = self.open_algo_orders()
+    def overview(self, account: dict[str, Any] | None = None,
+                 positions: list[dict[str, Any]] | None = None,
+                 algos: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        account = self.account() if account is None else account
+        positions = self.positions() if positions is None else positions
+        algos = self.open_algo_orders() if algos is None else algos
         stop_online = True
         for position in positions:
             side = position.get("positionSide")

@@ -2,7 +2,7 @@
 
 > **用途**：记录 `web/` SPA 与 `apk/` WebView 壳的可复核事实——技术栈与脚本、12 条 hash 路由与导航、页面字段与交互、`api.ts` 全量接口、状态/hooks/格式化、组件与 E2E 选择器、样式与响应式、`/admin` 静态页、APK 构建链与 `MainActivity` 结构。后续改前端、写 E2E、重打 APK 直接查本文。
 > **读者**：前端/全栈开发者、测试（E2E/真机验收）、负责发版与 APK 构建的人。
-> **最后核实**：2026-11-17 · 代码基线 `9a5cc4f` · 事实均标注 `路径:行号`
+> **最后核实**：2026-12-04 · 代码基线 `9a5cc4f` · 事实均标注 `路径:行号`
 > **相关文档**：[README 索引](README.md) · [01 项目总览](01-项目总览.md) · [03 接口参考](03-接口参考.md)
 > **可信度**：A（已对照当前代码核实）；标注“历史笔记（未复核）”的条目为 B。
 
@@ -397,3 +397,54 @@ ANDROID_HOME=/c/Users/<you>/AppData/Local/Android/Sdk bash apk/build.sh
 产物：pk/binancetrade.apk（约 25 KB），apt2 dump badging 验证 ersionCode=2 / versionName=0.2.0 / minSdk=26 / targetSdk=34；BuildConfig.DEFAULT_SERVER 与 32 字符 DEFAULT_TOKEN 来自 pk/.env。
 
 > ⚠️ 本机没有旧签名密钥，构建时**新生成了 pk/binancetrade.jks**（gitignored）：安装前必须先卸载手机上的旧版 App（签名不同无法覆盖）；**务必备份该 keystore**，否则以后无法升级安装。
+
+## 12. 安卓原生 App 更新机制（2026-12-04 新增）
+
+本节记录 `apk-native/` 原生 Kotlin App 的「检查更新 / 一键更新」，与旧 `apk/` WebView 壳无关。
+
+### 12.1 版本来源（三处必须一致）
+
+| 位置 | 当前值 | 证据 |
+| --- | --- | --- |
+| `AndroidManifest.xml` | `versionCode=17` / `versionName=0.6.1` | `apk-native/AndroidManifest.xml:4-5` |
+| `BuildConfig.kt` | `VERSION_CODE=17` / `VERSION_NAME=0.6.1` | `apk-native/src/BuildConfig.kt:6-7` |
+| `build.sh` 默认值 | `17` / `0.6.1`（可被环境变量覆盖） | `apk-native/build.sh:13-14` |
+
+`build.sh` 仍用 `--version-code/--version-name` 覆盖 manifest 中的值（`apk-native/build.sh:38`），因此三处不一致时以打包参数为准；本次已把默认值、manifest、BuildConfig 全部对齐，避免再出现 0.5.0/0.6.0/14/16 混用。
+
+### 12.2 更新流程
+
+1. **启动静默检查**：`MainActivity.onCreate` 调 `checkForUpdate(false)`（`apk-native/src/MainActivity.kt:86`），失败只写设置页状态、不 Toast、不弹窗；有新版本时给底部「设置」标签追加红点（`refreshNav`，`MainActivity.kt:519`）。
+2. **手动检查**：设置页「版本」行下方是整行主色按钮「检查更新」（`MainActivity.kt:468-490`）。点击后 `checkForUpdate(true)` 请求 `BuildConfig.SERVER_URL + "/download/latest.json?t=" + 时间戳`，连接/读取超时各 10s（`apk-native/src/Update.kt:51-84`）。
+3. **版本比较**：`SemVer.parse` + `compareTo` 只比较数字段，忽略 `v` 前缀、`-beta` 后缀与 `+build` 元数据（`Update.kt:18-47`）。
+   - 已最新：Toast「已是最新版本 0.6.1」（`MainActivity.kt:609-612`）。
+   - 有新版：`AlertDialog` 显示版本号、大小、note（`MainActivity.kt:618-633`）。
+4. **下载**：「立即更新」→ `DownloadManager.enqueue`，目标为 `setDestinationInExternalFilesDir(..., Environment.DIRECTORY_DOWNLOADS, "binancetrade-native.apk")`，媒体类型 `application/vnd.android.package-archive`（`MainActivity.kt:636-667`）。下载 URL 追加 `?v=版本号`，绕开 Cloudflare 对 APK 路径的 4 小时边缘缓存，避免新版 `latest.json` 配旧安装包。下载期间按钮置灰、文字变「下载中…」，防重复点击（`applyUpdateState`，`MainActivity.kt:536-548`）。
+5. **完成回调**：动态注册 `ACTION_DOWNLOAD_COMPLETE` 接收器（API 33+ 用 `RECEIVER_EXPORTED` 并校验 downloadId，`MainActivity.kt:669-689`），查询 `STATUS_SUCCESSFUL` 后弹「安装更新」对话框（`MainActivity.kt:691-733`）。
+6. **安装授权**：先调用 `packageManager.canRequestPackageInstalls()`；未授权则跳 `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`（带 `package:` URI），返回 `onResume` 后自动继续弹安装框（`MainActivity.kt:735-765,781-787`）。Manifest 已声明 `REQUEST_INSTALL_PACKAGES`（`AndroidManifest.xml:10`）。
+7. **调起系统安装器**：`Intent.ACTION_VIEW` + `content://com.binancetrade.panel.apkprovider/binancetrade-native.apk` + `FLAG_GRANT_READ_URI_PERMISSION` + ClipData（`MainActivity.kt:767-779`）。
+
+所有网络/IO/JSON 异常在 `checkForUpdate` 的 `try/catch` 与 `startDownload`/`onDownloadComplete` 中兜底，转成设置页状态文字与 Toast，不抛出到主线程（`MainActivity.kt:566-616,636-667,691-733`）。`UpdateChecker.fetch` 对非 2xx、缺 `version`、非法文件名主动抛 `IOException`（`Update.kt:52-84`）。
+
+### 12.3 轻量 ContentProvider（不依赖 androidx）
+
+`apk-native/src/Update.kt:89-128` 新增 `ApkProvider : android.content.ContentProvider`：
+
+- `openFile` 只允许读取应用私有外部下载目录下的 `binancetrade-native.apk`，返回 `ParcelFileDescriptor`（只读），拒绝其他路径（`Update.kt:92-101`）。
+- `getType` 固定返回 `application/vnd.android.package-archive`（`Update.kt:103`）。
+- Manifest 声明 `android:exported="false"`、`android:grantUriPermissions="true"`、authority `com.binancetrade.panel.apkprovider`（`apk-native/AndroidManifest.xml:31-36`）。
+- 未引入 `androidx.core.content.FileProvider`，因此构建链仍是 aapt2 + kotlinc + d8，无 Gradle/无 AndroidX。
+
+### 12.4 发布与 Web 入口
+
+- 构建：`bash apk-native/build.sh`，产物 `apk-native/binancetrade-native.apk`。
+- 发布：复制到 `web/dist/download/binancetrade-native.apk`，并更新 `web/dist/download/latest.json`（保留 `version/file/size_mb/released/note`，新增 `sha256`）。
+- 服务端静态目录直接托管 `web/dist`，所以 `https://bt.jacklika.com/download/latest.json` 与 `/download/binancetrade-native.apk` 会读到这里（`src/binancetrade/api/app.py:2029,2077-2087`）。
+- Web 设置页「关于」卡片新增「下载 / 更新安卓 App」，指向 `/download/` 新标签打开，并读取 `latest.json` 显示版本号；取不到就只显示入口（`web/src/pages/Settings.tsx:57-71,342-355`）。
+- 手机版 `web/dist/m.html:120` 原有「检查更新 / 下载安装包」链接保持可用；`web/dist/download/index.html` 的兜底链接随版本更新为 `?v=0.6.1`，页面脚本仍以 `latest.json` 为准。
+
+### 12.5 本次验收与已知限制
+
+- 构建/签名/权限/版本与 dex 关键字符串均已验证（`latest.json`、`DownloadManager`、`apkprovider`、`application/vnd.android.package-archive` 等）。
+- **未在真机验证**完整「下载 → 安装 → 覆盖升级」链路；`DownloadManager` 的 downloadId 未持久化，若下载期间进程被杀，重开 App 后不会再弹安装框，需重新点「检查更新」触发下载。
+- 覆盖安装要求新旧 APK 使用同一签名（`apk-native/native.jks`）；若手机上装的是其他签名版本，需先卸载。

@@ -63,20 +63,33 @@ def safe_next(value: str | None) -> str:
 
 
 class TwAuthStore:
+    """工作台登录用户库；库不可用时降级，不影响模块导入。"""
+
     def __init__(self, db_path: Path, allowed_emails: list[str]) -> None:
         self.db_path = Path(db_path)
         self.allowed = {email.strip().lower() for email in allowed_emails if email.strip()}
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(SCHEMA)
-            conn.commit()
+        self.available = True
+        self.init_error = ""
         try:
-            self.db_path.chmod(0o600)
-        except OSError:
-            pass
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._connect() as conn:
+                conn.executescript(SCHEMA)
+                conn.commit()
+            try:
+                self.db_path.chmod(0o600)
+            except OSError:
+                pass
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            self.available = False
+            self.init_error = str(exc)[:200]
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        if not getattr(self, "available", True):
+            raise RuntimeError("tw auth store unavailable")
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=10)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            raise RuntimeError("tw auth store unavailable") from exc
         conn.row_factory = sqlite3.Row
         return conn
 

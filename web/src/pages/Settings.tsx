@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react'
-import { CheckCircle2, Database, KeyRound, Lock, LogOut, Server, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { useEffect, useState, type FormEvent } from 'react'
+import { CheckCircle2, Database, Download, KeyRound, Lock, LogOut, Server, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { api, getServer, getToken, setServer, setToken, type ModeInfo } from '../api'
 import { Badge, Button, Card, CardHead, ErrorNote, Field, Skeleton, Stat, Toggle } from '../components/ui'
 import { cx, fmtDate, fmtDuration, fmtTime } from '../format'
@@ -52,6 +52,22 @@ export function Settings() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [killBusy, setKillBusy] = useState(false)
+  const [apkVersion, setApkVersion] = useState<string | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    fetch(`/download/latest.json?t=${Date.now()}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((json: { version?: string }) => {
+        if (alive && json?.version) setApkVersion(json.version)
+      })
+      .catch(() => {
+        // 取不到版本不阻塞页面，入口仍指向 /download/。
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
 
   const data = settings.data
 
@@ -323,6 +339,20 @@ export function Settings() {
               无实盘交易适配器，仅提供模拟执行。
             </div>
           </div>
+          <a
+            href="/download/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-accent/35 bg-accent/10 px-3 py-2.5 text-[11.5px] font-medium text-accent transition-colors hover:bg-accent/15"
+          >
+            <span className="flex items-center gap-2">
+              <Download size={13} />
+              下载 / 更新安卓 App
+            </span>
+            <span className="font-mono text-[10px] text-muted">
+              {apkVersion ? `最新 v${apkVersion}` : '前往下载页 →'}
+            </span>
+          </a>
           <p className="mt-4 border-t border-line-soft pt-3 font-mono text-[9.5px] leading-relaxed text-faint">
             客户端构建 {data?.version ?? '—'} · 令牌保存在 localStorage · 将面板暴露到 tailnet 之外时请使用 HTTPS。
           </p>

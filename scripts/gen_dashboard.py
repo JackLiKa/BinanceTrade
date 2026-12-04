@@ -403,7 +403,8 @@ if (window.matchMedia('(max-width: 899px)').matches) {{ location.replace('/m.htm
 </script>
 
 <h1><span>BinanceTrade</span> 交易看板</h1>
-<div class="meta">数据源 /api/trade/* · 30 秒自动刷新 · 生成于 {now}（北京时间）</div>
+<div class="meta">数据源 /api/trade/* · 30 秒自动刷新 · 生成于 {now}（北京时间）
+ · <a href="/pnl.html" style="color:#60a5fa;text-decoration:none">历史盈亏 →</a></div>
 {err_html}
 
 <div class="hero">
