@@ -1232,7 +1232,7 @@ class TradingService(ExtraMixin, SyncMixin):
             q = self._position_quality(pos)
             if q["ratio"] >= SCALEOUT_RATIO or q["upnl"] < SCALEOUT_MIN_PROFIT_U:
                 continue
-            qty = abs(_num(pos.get("position_amt"), 0.0) or 0.0)
+            qty = self._pos_qty(pos)
             half = _round_qty(qty / 2, MIN_QTY)
             if half <= 0:
                 continue
@@ -1265,6 +1265,14 @@ class TradingService(ExtraMixin, SyncMixin):
         return {"symbol": str(pos.get("symbol")), "side": str(pos.get("side")),
                 "room_tp_pct": round(room_tp, 2), "room_sl_pct": round(room_sl, 2),
                 "ratio": round(ratio, 2), "upnl": _num(pos.get("upnl"), 0.0) or 0.0}
+
+    @staticmethod
+    def _pos_qty(pos: dict) -> float:
+        """兼容交易所字段：positionAmt / position_amt 都认，避免取到 0 导致换仓失效。"""
+        for key in ("positionAmt", "position_amt", "positionAmount"):
+            if pos.get(key) is not None:
+                return abs(_num(pos.get(key), 0.0) or 0.0)
+        return 0.0
 
     def _try_rotation(self, candidates: list[dict[str, Any]],
                       positions: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1323,7 +1331,7 @@ class TradingService(ExtraMixin, SyncMixin):
         qty_now = 0.0
         for pos in positions:
             if str(pos.get("symbol")) == weakest["symbol"]:
-                qty_now = abs(_num(pos.get("position_amt"), 0.0) or 0.0)
+                qty_now = self._pos_qty(pos)
                 break
         if not qty_now:
             self._record_skip(None, f"换仓中止：{weakest['symbol']} 数量为 0", cand.get("symbol"))
