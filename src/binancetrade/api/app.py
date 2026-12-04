@@ -1545,6 +1545,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "SELECT * FROM shadow_reversal ORDER BY id DESC LIMIT ?", (limit,))]
         return {"count": len(rows), "rows": rows}
 
+    @app.get("/api/trade/diag/rotation", dependencies=guarded)
+    async def trade_diag_rotation() -> dict[str, Any]:
+        """只评估换仓逻辑，不下单：用于确认「仓位已满」时到底有没有在比较机会成本。"""
+        svc = trade_or_503()
+        def _run() -> dict[str, Any]:
+            scan = svc.scan()
+            cands = []
+            for row in svc.plan(scan):
+                cands.append({"symbol": row["symbol"], "side": row["side"], "entry": row["entry"],
+                              "tp": row["tp"], "basis": row.get("basis"), "signal_id": row.get("signal_id"),
+                              "reason": "basis"})
+            pos = svc.positions()
+            res = svc._try_rotation(cands, pos, dry_run=True)
+            return {"candidates": len(cands), "positions": [p.get("symbol") for p in pos], "result": res}
+        return await asyncio.to_thread(_run)
+
     @app.get("/api/trade/diag/timing", dependencies=guarded)
     async def trade_diag_timing() -> dict[str, Any]:
         """分段计时，定位单轮决策耗时。"""

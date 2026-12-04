@@ -1275,8 +1275,9 @@ class TradingService(ExtraMixin, SyncMixin):
         return 0.0
 
     def _try_rotation(self, candidates: list[dict[str, Any]],
-                      positions: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """用最强候选替换最弱持仓。返回执行摘要，未执行返回 None。"""
+                      positions: list[dict[str, Any]], dry_run: bool = False
+                      ) -> dict[str, Any] | None:
+        """用最强候选替换最弱持仓。dry_run=True 只评估不执行。"""
         if not candidates or not positions:
             return None
         with self._connect() as conn:
@@ -1324,8 +1325,12 @@ class TradingService(ExtraMixin, SyncMixin):
         if edge_gap < cost_pct * ROTATE_COST_MULTIPLE:
             reasons.append(f"强度差不足以覆盖 {ROTATE_COST_MULTIPLE} 倍成本 {cost_pct*ROTATE_COST_MULTIPLE:.2f}%")
         if reasons:
-            self._record_skip(None, "换仓评估未执行：" + "；".join(reasons), cand.get("symbol"))
-            return None
+            if not dry_run:
+                self._record_skip(None, "换仓评估未执行：" + "；".join(reasons), cand.get("symbol"))
+            return ({"dry": True, "would_rotate": False, "candidate": cand.get("symbol"),
+                     "weakest": weakest.get("symbol"), "edge": round(cand_edge, 2),
+                     "room": round(held_room, 2), "gap": round(edge_gap, 2),
+                     "reasons": reasons} if dry_run else None)
 
         # 先平弱仓，再开强仓
         qty_now = 0.0
@@ -1334,8 +1339,10 @@ class TradingService(ExtraMixin, SyncMixin):
                 qty_now = self._pos_qty(pos)
                 break
         if not qty_now:
-            self._record_skip(None, f"换仓中止：{weakest['symbol']} 数量为 0", cand.get("symbol"))
-            return None
+            if not dry_run:
+                self._record_skip(None, f"换仓中止：{weakest['symbol']} 数量为 0", cand.get("symbol"))
+            return ({"dry": True, "would_rotate": False, "reasons": [f"{weakest['symbol']} 数量为 0"]}
+                    if dry_run else None)
         try:
             with self._connect() as conn:
                 conn.execute("UPDATE trades SET note='rotate' WHERE symbol=? AND side=?"
@@ -2263,6 +2270,7 @@ class TradingService(ExtraMixin, SyncMixin):
                              request=params, response={}, algo_id="", status="ERROR",
                              error=str(exc), source_signal_id=candidate["signal_id"])
             self._consecutive_failures += 1
+            self._record_skip(candidate["signal_id"], f"下单失败 {symbol}: {str(exc)[:120]}", symbol)
             return False
         self._consecutive_failures = 0
         order_id = str(response.get("orderId") or "")
@@ -2316,6 +2324,7 @@ class TradingService(ExtraMixin, SyncMixin):
                     )
             except Exception as exc:  # noqa: BLE001
                 self._audit("position.force_close_failed", {"symbol": symbol, "error": str(exc)[:200]})
+            self._record_skip(candidate["signal_id"], f"保护单挂失败，已强平 {symbol}", symbol)
             return False
         return True
 
