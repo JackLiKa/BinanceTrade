@@ -18,7 +18,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import RedirectResponse, JSONResponse
 from fastapi import (
     Depends,
     FastAPI,
@@ -1326,6 +1326,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="必须提供 enable")
         return await asyncio.to_thread(trade_or_503().kill, bool(payload["enable"]))
 
+    @app.post("/api/trade/rebalance", dependencies=guarded)
+    async def trade_rebalance(payload: dict[str, Any]) -> dict[str, Any]:
+        if not payload.get("confirm"):
+            raise HTTPException(status_code=400, detail="必须带 confirm=true")
+        try:
+            return await asyncio.to_thread(
+                trade_or_503().rebalance_risk,
+                str(payload.get("symbol", "")),
+                payload.get("target_pct"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/trade/close", dependencies=guarded)
     async def trade_close(payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -1377,6 +1390,88 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
+    @app.post("/api/trade/task/report", dependencies=guarded)
+    async def trade_task_report(payload: dict[str, Any]) -> dict[str, Any]:
+        svc = trade_or_503()
+        return await asyncio.to_thread(
+            svc.record_task_run, str(payload.get("summary") or ""),
+            payload.get("steps") or [], str(payload.get("status") or "ok"),
+            str(payload.get("kind") or "cron"))
+
+    @app.get("/api/trade/task/reports", dependencies=guarded)
+    async def trade_task_reports(limit: int = Query(20, ge=1, le=100)) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(trade_or_503().task_reports, limit)
+
+    @app.get("/api/public/rounds", tags=["public"])
+    async def public_rounds(limit: int = Query(8, ge=1, le=30)) -> dict[str, Any]:
+        """公开只读：每轮决策的推理链，供看板/手机端展示「这轮到底做了什么」。"""
+        svc = trade_or_503()
+        rounds = await asyncio.to_thread(svc.round_reports, limit)
+        tasks = await asyncio.to_thread(svc.task_reports, 10)
+        resp = JSONResponse({"rounds": rounds, "tasks": tasks})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    REVIEW_DIR = "/home/wmac/astrbot/data/trading/reviews"
+
+    def _review_index(limit: int = 30) -> list[dict[str, Any]]:
+        import json as _json
+        import pathlib as _pl
+        d = _pl.Path(REVIEW_DIR)
+        if not d.exists():
+            return []
+        items: list[dict[str, Any]] = []
+        for f in sorted(d.glob("*.md"), reverse=True)[:limit]:
+            meta: dict[str, Any] = {}
+            side = f.with_suffix(".json")
+            if side.exists():
+                try:
+                    meta = _json.loads(side.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    meta = {}
+            items.append({
+                "name": f.name, "size": f.stat().st_size, "mtime": f.stat().st_mtime,
+                "order_no": meta.get("order_no") or f.stem,
+                "window": meta.get("window") or "",
+                "verdict": meta.get("verdict") or "",
+                "issues": meta.get("issues", 0),
+                "net": meta.get("net"), "rounds": meta.get("rounds"),
+            })
+        return items
+
+    @app.get("/api/public/reviews", tags=["public"])
+    async def public_reviews(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+        """公开只读：12 小时复盘工单列表。"""
+        resp = JSONResponse({"reviews": await asyncio.to_thread(_review_index, limit)})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/api/public/reviews/{name}/download", tags=["public"])
+    async def public_review_download(name: str) -> Any:
+        import pathlib as _pl
+        from fastapi.responses import FileResponse
+        safe = _pl.Path(name).name
+        path = _pl.Path(REVIEW_DIR) / safe
+        if not path.exists():
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return FileResponse(path, media_type="text/markdown", filename=safe)
+
+    @app.get("/api/public/reviews/{name}", tags=["public"])
+    async def public_review_detail(name: str) -> Any:
+        """公开只读：单张工单的 Markdown 原文。"""
+        import pathlib as _pl
+        safe = _pl.Path(name).name
+        if not safe.endswith(".md"):
+            return JSONResponse({"error": "bad name"}, status_code=400)
+        path = _pl.Path(REVIEW_DIR) / safe
+        if not path.exists():
+            return JSONResponse({"error": "not found"}, status_code=404)
+        resp = JSONResponse({"name": safe, "markdown": path.read_text(encoding="utf-8")})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.get("/api/trade/stats/legs", dependencies=guarded)
     async def trade_stats_legs(days: int = Query(30, ge=1, le=365)) -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503().stats_legs, days)
@@ -1406,6 +1501,125 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/trade/diag/structure", dependencies=guarded)
     async def trade_diag_structure(symbol: str = Query(...)) -> dict[str, Any]:
         return await asyncio.to_thread(trade_or_503()._structure, symbol)
+
+    @app.get("/api/trade/diag/shadow", dependencies=guarded)
+    async def trade_diag_shadow() -> dict[str, Any]:
+        svc = trade_or_503()
+        rows = await asyncio.to_thread(svc.shadow_scan, True)
+        return {"probe": rows}
+
+    @app.get("/api/trade/scheduler", dependencies=guarded)
+    async def trade_scheduler() -> dict[str, Any]:
+        svc = trade_or_503()
+        th = getattr(svc, "_thread", None)
+        with svc._connect() as conn:
+            row = conn.execute("SELECT MAX(ts) FROM runs WHERE error IS NULL").fetchone()
+        last_ok = float(row[0] or 0) if row else 0.0
+        return {"thread_alive": bool(th and th.is_alive()),
+                "in_run": bool(getattr(svc, "_in_run", False)),
+                "last_ok_run": last_ok,
+                "seconds_since_ok": round(time.time() - last_ok, 1) if last_ok else None,
+                "interval": 900}
+
+    @app.get("/api/public/news", include_in_schema=False)
+    async def public_news(limit: int = Query(30, ge=1, le=200),
+                          only_key: bool = Query(False)) -> dict[str, Any]:
+        """手机端「头条」页数据：按时间倒序，可选只看 importance ≥2。"""
+        svc = trade_or_503()
+        with svc._connect() as conn:
+            svc._news_ddl(conn)
+            sql = ("SELECT ts,title,source,symbols,sentiment,importance,channel,url,kind"
+                   " FROM news WHERE dup_of IS NULL")
+            if only_key:
+                sql += " AND importance >= 2"
+            sql += " ORDER BY ts DESC LIMIT ?"
+            rows = [dict(r) for r in conn.execute(sql, (limit,))]
+        return {"count": len(rows), "ts": __import__("time").time(), "rows": rows}
+
+    @app.get("/api/trade/shadow", dependencies=guarded)
+    async def trade_shadow(limit: int = Query(20)) -> dict[str, Any]:
+        svc = trade_or_503()
+        with svc._connect() as conn:
+            svc._shadow_ddl(conn)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM shadow_reversal ORDER BY id DESC LIMIT ?", (limit,))]
+        return {"count": len(rows), "rows": rows}
+
+    @app.get("/api/trade/diag/rotation", dependencies=guarded)
+    async def trade_diag_rotation() -> dict[str, Any]:
+        """只评估换仓逻辑，不下单：用于确认「仓位已满」时到底有没有在比较机会成本。"""
+        svc = trade_or_503()
+        def _run() -> dict[str, Any]:
+            scan = svc.scan()
+            cands = []
+            for row in svc.plan(scan):
+                cands.append({"symbol": row["symbol"], "side": row["side"], "entry": row["entry"],
+                              "tp": row["tp"], "basis": row.get("basis"), "signal_id": row.get("signal_id"),
+                              "reason": "basis"})
+            pos = svc.positions()
+            res = svc._try_rotation(cands, pos, dry_run=True)
+            return {"candidates": len(cands), "positions": [p.get("symbol") for p in pos], "result": res}
+        return await asyncio.to_thread(_run)
+
+    @app.get("/api/trade/diag/timing", dependencies=guarded)
+    async def trade_diag_timing() -> dict[str, Any]:
+        """分段计时，定位单轮决策耗时。"""
+        import time as _t
+        svc = trade_or_503()
+        out: dict[str, Any] = {}
+        for name, fn in (
+            ("account", svc.account),
+            ("scan", svc.scan),
+            ("context_cards", lambda: svc.context_cards(refresh=True)),
+            ("intraday", lambda: svc.intraday_candidates(svc.account())),
+            ("positions", svc.positions),
+            ("algos", svc.open_algo_orders),
+        ):
+            t0 = _t.time()
+            try:
+                await asyncio.to_thread(fn)
+                out[name] = round(_t.time() - t0, 2)
+            except Exception as exc:  # noqa: BLE001
+                out[name] = f"err:{str(exc)[:60]}"
+        return out
+
+    @app.get("/api/trade/diag/check", dependencies=guarded)
+    async def trade_diag_check(symbol: str = Query(...)) -> dict[str, Any]:
+        """只跑开仓前校验，不下单，用于核对盘中链路每一道闸。"""
+        svc = trade_or_503()
+        acct = await asyncio.to_thread(svc.account)
+        cand = None
+        for c in await asyncio.to_thread(svc.intraday_candidates, acct):
+            if c.get("symbol") == symbol:
+                cand = c
+                break
+        if cand is None:
+            return {"symbol": symbol, "found": False}
+        ok, reasons, snap = await asyncio.to_thread(svc._pre_trade_checks, cand, acct, record=False)
+        return {"symbol": symbol, "found": True, "side": cand.get("side"),
+                "passed": ok, "reasons": reasons, "checks": snap.get("checks")}
+
+    @app.get("/api/trade/diag/intraday", dependencies=guarded)
+    async def trade_diag_intraday(symbol: str = Query("")) -> dict[str, Any]:
+        svc = trade_or_503()
+        raw = await asyncio.to_thread(svc.intraday_candidates, svc.account())
+        detail: dict[str, Any] = {}
+        probe = symbol or "AMDUSDT"
+        try:
+            tk = await asyncio.to_thread(svc._gw, "GET", "/fapi/v1/ticker/24hr",
+                                         {"symbol": probe}, signed=False)
+            ks = await asyncio.to_thread(svc._klines, probe)
+            detail = {
+                "probe": probe,
+                "volume": round(float(tk.get("quoteVolume") or 0) / 1e8, 3),
+                "volume_min": getattr(svc, "VOLUME_MIN", None),
+                "klines": len(ks),
+                "volume_attr": getattr(svc, "VOLUME_MIN", "缺失"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            detail = {"probe": probe, "error": str(exc)[:200]}
+        return {"count": len(raw), "items": raw[:6],
+                "errors": [x for x in raw if "error" in x][:5], "detail": detail}
 
     @app.get("/api/trade/diag/short-gate", dependencies=guarded)
     async def trade_diag_short_gate(symbol: str = Query(...)) -> dict[str, Any]:
@@ -1768,8 +1982,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     web_root = settings.web_dir.resolve()
 
     @app.get("/", include_in_schema=False)
-    async def root_board() -> Response:
-        """根路径直接渲染交易看板（由 gen_dashboard 生成到 web/dist）。"""
+    async def root_board(request: Request) -> Response:
+        """根路径：手机 UA 直接跳手机版，避免 APK WebView 先渲染桌面版再跳转。"""
+        ua = (request.headers.get("user-agent") or "").lower()
+        if any(k in ua for k in ("android", "iphone", "ipad", "mobile")):
+            return RedirectResponse("/m.html", status_code=302,
+                                    headers={"Cache-Control": "no-store"})
         board = settings.web_dir / "dashboard.html"
         if board.is_file():
             return FileResponse(board, headers={"Cache-Control": "no-store"})
@@ -1784,7 +2002,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="not found")
         if path:
             target = (web_root / path).resolve()
-            if target.is_file() and web_root in target.parents:
+            # 目录请求（如 /download/）要返回目录下的 index.html，
+            # 否则会落到 SPA 首页，被前端登录守卫接管，出现「点下载跳登录」的死循环。
+            if target.is_dir() and (target / "index.html").is_file():
+                target = (target / "index.html").resolve()
+            if target.is_file() and (target == web_root or web_root in target.parents):
                 cache = (
                     "public, max-age=31536000, immutable"
                     if path.startswith("assets/")

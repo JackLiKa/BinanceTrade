@@ -50,6 +50,7 @@ KEYWORDS = {
 
 POS_WORDS = ["超预期", "上调", "中标", "回购", "新高", "获批", "涨价", "订单", "扩容", "增长", "交付", "合作"]
 NEG_WORDS = ["下调", "调查", "诉讼", "亏损", "减持", "延期", "召回", "暴跌", "裁员", "违约", "制裁", "起诉", "搁置", "停产"]
+GENERIC_KEYWORDS = {"GPU", "算力", "芯片", "AI", "半导体"}
 EVENT_WORDS = ["财报", "业绩", "指引", "发布会", "听证", "国会", "反垄断", "出口管制", "禁售", "解禁", "股东大会"]
 
 FUNDAMENTALS: dict[str, dict[str, Any]] = {
@@ -204,9 +205,60 @@ def fetch_news(limit: int = 40) -> list[dict[str, Any]]:
     return items
 
 
+EXTRA_EVENTS = ["做空", "做多", "收购", "并购", "回购", "减持", "增持", "裁员", "罢工",
+                "起诉", "罚款", "破产", "降息", "加息", "禁售", "禁令"]
+
+
+def news_events(text: str) -> set[str]:
+    """从新闻里抽取「事件词」；两条新闻事件词集合不同，即使同标的也不合并，避免吃掉新事件。"""
+    t = (text or "").lower()
+    words = {w for w in list(EVENT_WORDS) + EXTRA_EVENTS if w in t}
+    return words
+
+
+def news_tokens(text: str) -> set[str]:
+    """粗粒度关键词：把规范化后的文本切成二元字组，用于判断两条新闻是否在讲同一件事。"""
+    norm = news_fingerprint(text, 160)
+    if len(norm) < 8:
+        return set()
+    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+
+def news_fingerprint(text: str, n: int = 120) -> str:
+    """新闻指纹：去掉空白、标点与省略号差异，取前 n 个字，用于识别同一事件的重复推送。"""
+    raw = (text or "").lower()
+    drop = set(' \t\r\n，。、；：！？…—·"\'“”‘’()（）[]【】<>《》/-_~|')
+    norm = "".join(ch for ch in raw if ch not in drop)
+    return norm[:n]
+
+
+KEYWORDS_ALL = sorted({k for ks in KEYWORDS.values() for k in ks})
+NEGATION_WORDS = ["否认", "辟谣", "澄清", "不实", "误报", "谣传", "撤销", "撤回", "取消",
+                  "结束调查", "解除", "未发现", "不存在", "无罪", "驳回", "终止"]
+RESOLVE_WORDS = ["撤销", "撤回", "取消", "结束调查", "解除", "未发现", "不存在", "无罪", "驳回", "终止"]
+
+
 def score_text(text: str) -> int:
-    pos = sum(1 for w in POS_WORDS if w in text)
-    neg = sum(1 for w in NEG_WORDS if w in text)
+    """情绪打分：正负词计数，但先处理否定/澄清语境。
+
+    否则「否认关于英伟达调查干预的报道」会因命中「调查」被判成利空，方向正好相反。
+    """
+    head = (text or "")[:200]
+    pos = sum(1 for w in POS_WORDS if w in head)
+    neg = sum(1 for w in NEG_WORDS if w in head)
+    if any(w in head for w in NEGATION_WORDS):
+        # 被否掉/被澄清的那条负面不计入；若是「撤销/结束/未发现」这类，视为转为正面
+        neg = max(0, neg - 1)
+        if any(w in head for w in RESOLVE_WORDS):
+            pos += 1
+    # 「裁员少于原计划」这类是对负面事件的削弱，不该按利空算
+    if "裁员" in head and any(w in head for w in ("减少", "低于", "缩减", "暂缓", "取消")):
+        neg = max(0, neg - 1)
+    # 纯宏观/汇率类新闻不指向具体个股，不给方向分（避免把美元走强当成某只票的利多）
+    macro_only = any(w in head for w in ("美元", "欧元", "汇率", "美债", "收益率", "日元", "美联储"))
+    company_hit = any(k.lower() in head.lower() for k in KEYWORDS_ALL) if KEYWORDS_ALL else False
+    if macro_only and not company_hit:
+        return 0
     return max(-2, min(2, pos - neg))
 
 
@@ -272,6 +324,14 @@ class ExtraMixin:
             except sqlite3.OperationalError:
                 pass
 
+    def _news_migrate(self, conn) -> None:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(news)")}
+        if "fp" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN fp TEXT")
+        if "dup_of" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN dup_of TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_news_fp ON news(fp)")
+
     def save_news(self, items: list[dict[str, Any]]) -> int:
         if not items:
             return 0
@@ -280,22 +340,67 @@ class ExtraMixin:
             text = (it.get("text") or "").strip()
             if not text:
                 continue
-            nid = __import__("hashlib").sha256(
-                f"{text[:200]}|{int(it.get('ts') or 0) // 3600}".encode()
-            ).hexdigest()[:24]
+            fp = news_fingerprint(text)
+            nid = __import__("hashlib").sha256(f"{fp}|{int(it.get('ts') or 0) // 21600}".encode()).hexdigest()[:24]
             symbols = [s for s, kws in KEYWORDS.items() if any(k.lower() in text.lower() for k in kws)]
             tags = sorted({w for w in (HIGH_WEIGHT + MED_WEIGHT) if w.lower() in text.lower()})[:6]
             rows.append((nid, float(it.get("ts") or time.time()), it.get("channel") or "",
                          text[:1000], ",".join(symbols), score_text(text),
-                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags)))
+                         it.get("kind") or "live", int(it.get("importance") or 0), ",".join(tags), fp))
         with self._connect() as conn:
             self._news_ddl(conn)
+            self._news_migrate(conn)
+            recent = [dict(r) for r in conn.execute(
+                "SELECT id, ts, fp, symbols, sentiment FROM news"
+                " WHERE ts > ? AND dup_of IS NULL AND fp IS NOT NULL",
+                (time.time() - 21600,))]
             before = conn.total_changes
-            conn.executemany(
-                "INSERT OR IGNORE INTO news(id,ts,channel,title,symbols,sentiment,kind,importance,tags)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
-                [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]) for r in rows],
-            )
+            for r in rows:
+                fp = r[9]
+                dup = None
+                for old in recent:
+                    ofp = old.get("fp") or ""
+                    if not ofp:
+                        continue
+                    if abs(float(old.get("ts") or 0) - r[1]) > 1800:
+                        continue      # 只和半小时内的推送比对，跨时段的同类表述不算重复
+                    old_senti = int(old.get("sentiment") or 0)
+                    new_senti = int(r[5] or 0)
+                    # 一多一空绝不合并：宁可重复显示，也不让利好被利空吃掉
+                    if (old_senti > 0 and new_senti < 0) or (old_senti < 0 and new_senti > 0):
+                        continue
+                    ev_old, ev_new = news_events(ofp), news_events(fp)
+                    # 事件词不同就不合并：例如「Arm 涨幅收窄」vs「Arm 涨幅收窄 + 被做空」是两条新闻
+                    if ev_old != ev_new:
+                        continue
+                    if ofp.startswith(fp[:25]) or fp.startswith(ofp[:25]):
+                        dup = old["id"]
+                        break
+                    try:
+                        from difflib import SequenceMatcher
+                        if SequenceMatcher(None, ofp[:120], fp[:120]).ratio() >= 0.82:
+                            dup = old["id"]
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # 更激进的事件聚类：同一标的 + 同一半小时 + 关键词重叠 ≥0.28
+                    old_syms = {x for x in str(old.get("symbols") or "").split(",") if x}
+                    new_syms = {x for x in str(r[4] or "").split(",") if x}
+                    if old_syms & new_syms:
+                        a, b = news_tokens(ofp), news_tokens(fp)
+                        if a and b and len(a & b) / len(a | b) >= 0.28:
+                            dup = old["id"]
+                            break
+                if dup:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO news(id, ts, channel, title, source, symbols,"
+                    " sentiment, kind, importance, tags, fp)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (r[0], r[1], r[2], r[3], "华尔街见闻", r[4], r[5], r[6], r[7], r[8], r[9]),
+                )
+                recent.append({"id": r[0], "ts": r[1], "fp": fp, "symbols": r[4],
+                               "sentiment": r[5]})
             inserted = conn.total_changes - before
             conn.execute("DELETE FROM news WHERE ts < ?", (time.time() - NEWS_TTL_DAYS * 86400,))
         return inserted
@@ -459,14 +564,25 @@ class ExtraMixin:
                 continue
             text = str(item.get("title") or "")
             senti = int(item.get("sentiment") or 0)
+            # 只认「标题里点名该公司」的新闻，并且按标题去重：
+            # 大盘综述常在正文顺带提到公司，按正文匹配会把热度分刷虚（SKHY/6.0 就是这么来的）
+            head = text.split("\n")[0][:90]
+            body = text.lower()
             for name, ticker in COMPANY_MAP.items():
-                if name.lower() not in text.lower():
+                low = name.lower()
+                # 标题点名 → 直接算；只在正文出现 → 必须是重要度 ≥3 的大新闻才算
+                if low not in head.lower() and not (imp >= 3 and low in body):
                     continue
                 if ticker in existing_tickers:
                     continue
                 rec = found.setdefault(ticker, {"ticker": ticker, "name": name, "mentions": 0,
-                                                "sentiment": 0, "theme": "", "headlines": []})
+                                                "sentiment": 0, "theme": "", "headlines": [],
+                                                "seen": set(), "weight": 0})
+                if head in rec["seen"]:
+                    continue
+                rec["seen"].add(head)
                 rec["mentions"] += 1
+                rec["weight"] += imp           # 重要度加权
                 rec["sentiment"] += senti
                 if len(rec["headlines"]) < 2:
                     rec["headlines"].append(text[:80])
@@ -499,23 +615,52 @@ class ExtraMixin:
                     side = "SHORT"
                 else:
                     side = "WATCH"   # 方向不明，先观察
-                score = rec["mentions"] * 2 + abs(rec["sentiment"]) + (1 if rec.get("theme") else 0)
+                # 打分口径：独立标题数 ×2 + 重要度 - 情绪绝对值的 1/2 + 主题加成
+                score = (rec["mentions"] * 2
+                         + round(rec.get("weight", 0) / 3.0, 1)
+                         + abs(rec["sentiment"]) / 2
+                         + (1 if rec.get("theme") else 0))
                 reason = "；".join(filter(None, [
                     f"新闻提及 {rec['mentions']} 次",
                     f"情绪 {rec['sentiment']:+d}",
                     rec.get("theme") or "",
                     (rec["headlines"][0] if rec["headlines"] else ""),
                 ]))
+                rec.pop("seen", None)
+                # 标的自检：合约存在 + 成交额 ≥1 亿 + 点差 ≤0.15%，通过才进「待加入宇宙」队列
+                status, check_note = "pending_universe", ""
+                try:
+                    tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
+                    vol = float(tk.get("quoteVolume") or 0)
+                    book = self._gw("GET", "/fapi/v1/depth", {"symbol": symbol, "limit": 5}, signed=False)
+                    bid = float(book["bids"][0][0]) if book.get("bids") else 0
+                    ask = float(book["asks"][0][0]) if book.get("asks") else 0
+                    spread = (ask - bid) / bid * 100 if bid and ask else 99
+                    check_note = f"自检：成交额 {vol/1e8:.2f} 亿、点差 {spread:.3f}%"
+                    if vol < 1e8 or spread > 0.15:
+                        status = "rejected"
+                        check_note += "（未达 1 亿/0.15% 门槛，仅观察）"
+                except Exception as exc:  # noqa: BLE001
+                    status = "rejected"
+                    check_note = f"自检失败：{str(exc)[:60]}"
+                reason = f"{reason}；{check_note}" if check_note else reason
                 cur = conn.execute(
                     "INSERT INTO candidates(ticker,symbol,name,sector,side,score,mentions,reason,"
-                    "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?,?)"
+                    "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT(ticker) DO UPDATE SET score=excluded.score, side=excluded.side,"
-                    " mentions=excluded.mentions, reason=excluded.reason, updated_at=excluded.updated_at"
+                    " mentions=excluded.mentions, reason=excluded.reason, status=excluded.status,"
+                    " updated_at=excluded.updated_at"
                     " WHERE candidates.status='proposed'",
                     (ticker, symbol, rec["name"], "待分类", side, float(score), rec["mentions"],
-                     reason[:400], time.time(), time.time()),
+                     reason[:400], status, time.time(), time.time()),
                 )
                 added += cur.rowcount
+        # 过期清理：6 小时没再被点名、且仍处于待审的候选，标为 expired，
+        # 避免「大盘综述刷出来的高分」长期挂在候选池里误导决策
+        with self._connect() as conn:
+            conn.execute("UPDATE candidates SET status='expired', updated_at=? "
+                         "WHERE status IN ('proposed','pending_universe') AND updated_at < ?",
+                         (time.time(), time.time() - 6 * 3600))
         auto = self._auto_adopt_candidates()
         return {"news_scanned": len(news), "matched": len(found), "upserted": added,
                 "auto_adopted": auto}
@@ -666,7 +811,7 @@ class ExtraMixin:
             self._news_ddl(conn)
             return [dict(r) for r in conn.execute(
                 "SELECT id,ts,channel,kind,title,symbols,sentiment,importance,tags"
-                " FROM news ORDER BY ts DESC LIMIT ?", (limit,)
+                " FROM news WHERE dup_of IS NULL ORDER BY ts DESC LIMIT ?", (limit,)
             )]
 
     def news_stats(self) -> dict[str, Any]:
@@ -688,9 +833,32 @@ class ExtraMixin:
         self.save_news(items)
         cards: dict[str, Any] = {}
         for symbol, kws in KEYWORDS.items():
-            hits = [it["text"] for it in items if any(k.lower() in it["text"].lower() for k in kws)]
-            senti = max(-3, min(3, sum(score_text(h) for h in hits)))
-            event_flags = sorted({w for h in hits for w in EVENT_WORDS if w in h})
+            hits_raw = [it["text"] for it in items if any(k.lower() in it["text"].lower() for k in kws)]
+            seen_fp: set[str] = set()
+            hits: list[str] = []
+            for h in hits_raw:
+                f = news_fingerprint(h)
+                if f in seen_fp:
+                    continue        # 同一事件的重复推送只算一次
+                seen_fp.add(f)
+                hits.append(h)
+            # 同一事件只计一次情绪；若同时出现利多与利空，取「更占优的一侧」而不是正负相抵，
+            # 避免一条强利空被两条弱利多抵消后变成中性（会误放行）
+            per = [score_text(h) for h in hits]
+            pos = sum(x for x in per if x > 0)
+            neg = sum(x for x in per if x < 0)
+            if pos and neg:
+                senti = max(-3, min(3, pos if pos >= abs(neg) else neg))
+                conflict = True
+            else:
+                senti = max(-3, min(3, pos + neg))
+                conflict = False
+            # 事件标志必须「点名该公司」，否则泛泛的行情综述（含国会/听证等词）会造成误否决
+            strict_kws = [k for k in kws if k not in GENERIC_KEYWORDS]
+            # 只看标题（正文首行）：泛泛的行情综述常在正文提到公司，用正文会造成误否决
+            titles = [h.split("\n")[0][:90] for h in hits]
+            named_hits = [t for t in titles if any(k.lower() in t.lower() for k in strict_kws)]
+            event_flags = sorted({w for t in named_hits for w in EVENT_WORDS if w in t})
             upcoming = self._upcoming_events(symbol)
             if upcoming:
                 event_flags = sorted(set(event_flags) | {e["kind"] for e in upcoming})
@@ -706,6 +874,8 @@ class ExtraMixin:
                 "fundamental": f_score, "event": e_score, "news": n_score, "total": total,
                 "bias": bias, "veto": e_score <= -2, "news_hits": len(hits),
                 "event_flags": event_flags, "headline": hits[0][:90] if hits else "",
+                "news_conflict": conflict,
+                "event_evidence": [h[:70] for h in named_hits[:2]],
                 "note": base.get("note", ""),
             }
         _CONTEXT_MEMORY["ts"] = now
@@ -779,10 +949,120 @@ class ExtraMixin:
             return {"id": cur.lastrowid, "symbol": symbol.upper(), "kind": kind,
                     "title": title, "ts": float(ts), "impact": impact}
 
+    # -- 崩盘反弹影子模块（只记录、不下单）--------------------------------
+    SHADOW_SYMBOLS = ("BTCUSDT", "ETHUSDT", "COINUSDT", "MSTRUSDT", "HOODUSDT")
+
+    def _shadow_ddl(self, conn) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS shadow_reversal("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, symbol TEXT, price REAL,"
+            " cond_json TEXT, r5 REAL, r15 REAL, r30 REAL, r60 REAL, note TEXT)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_shadow_ts ON shadow_reversal(ts)")
+
+    def shadow_scan(self, probe: bool = False) -> list[dict[str, Any]]:
+        """六条力竭条件全满足才记一条，用于验证「杀跌反弹」是否真有正期望。"""
+        out: list[dict[str, Any]] = []
+        now = time.time()
+        with self._connect() as conn:
+            self._shadow_ddl(conn)
+            recent = {r["symbol"] for r in conn.execute(
+                "SELECT symbol FROM shadow_reversal WHERE ts > ?", (now - 7200,))}
+        for symbol in self.SHADOW_SYMBOLS:
+            if symbol in recent and not probe:
+                continue
+            try:
+                tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
+                drop = float(tk.get("priceChangePercent") or 0)
+                prem = self._gw("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
+                f_apr = float(prem.get("lastFundingRate") or 0) * 3 * 365 * 100
+                ks = self._klines(symbol, "5m", 40)
+                closes = [float(k[4]) for k in ks]
+                highs = [float(k[2]) for k in ks]
+                lows = [float(k[3]) for k in ks]
+                vols = [float(k[5]) for k in ks]
+                if len(closes) < 25:
+                    continue
+                rng = highs[-1] - lows[-1]
+                lower_wick = min(closes[-1], highs[-1]) - lows[-1]
+                base = sorted(vols[-21:-1])[len(vols[-21:-1]) // 2] or 1
+                climax = vols[-1] >= 2.5 * base
+                no_new_low = closes[-1] > lows[-2] and closes[-1] > lows[-1]
+                reclaim = closes[-1] > highs[-2] and closes[-1] > self._ema(closes[-20:], 20)
+                try:
+                    taker = self._gw("GET", "/futures/data/takerlongshortRatio",
+                                     {"symbol": symbol, "period": "5m", "limit": 2}, signed=False)
+                    buy_ratio = float(taker[-1].get("buySellRatio") or 0) if taker else 0.0
+                except Exception:  # noqa: BLE001
+                    buy_ratio = 0.0
+                try:
+                    oi = self._gw("GET", "/futures/data/openInterestHist",
+                                  {"symbol": symbol, "period": "1h", "limit": 2}, signed=False)
+                    oi_chg = (float(oi[-1]["sumOpenInterest"]) / float(oi[0]["sumOpenInterest"]) - 1) * 100 if len(oi) >= 2 else 0.0
+                except Exception:  # noqa: BLE001
+                    oi_chg = 0.0
+                cond = {
+                    "drop24_pct": round(drop, 2),
+                    "funding_apr": round(f_apr, 1),
+                    "volume_climax": climax,
+                    "lower_wick_ratio": round(lower_wick / rng, 2) if rng else 0,
+                    "no_new_low": no_new_low,
+                    "reclaim": reclaim,
+                    "taker_buy_ratio": round(buy_ratio, 2),
+                    "oi_1h_change": round(oi_chg, 2),
+                }
+                passed = (drop <= -8 and f_apr <= -30 and climax
+                          and (lower_wick / rng >= 0.5 if rng else False)
+                          and no_new_low and reclaim and buy_ratio >= 1.2 and oi_chg <= -5)
+                if probe:
+                    out.append({"symbol": symbol, "passed": bool(passed), **cond})
+                if passed and not probe:
+                    with self._connect() as conn:
+                        self._shadow_ddl(conn)
+                        conn.execute(
+                            "INSERT INTO shadow_reversal(ts,symbol,price,cond_json) VALUES(?,?,?,?)",
+                            (now, symbol, float(tk.get("lastPrice") or 0), json.dumps(cond, ensure_ascii=False)))
+                    out.append({"symbol": symbol, **cond})
+            except Exception:  # noqa: BLE001
+                continue
+        self._shadow_fill_outcomes()
+        return out
+
+    def _shadow_fill_outcomes(self) -> None:
+        """回填 5/15/30/60 分钟收益，形成可统计的样本。"""
+        now = time.time()
+        with self._connect() as conn:
+            self._shadow_ddl(conn)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id,ts,symbol,price,r5,r15,r30,r60 FROM shadow_reversal"
+                " WHERE ts > ? AND (r5 IS NULL OR r15 IS NULL OR r30 IS NULL OR r60 IS NULL)",
+                (now - 7200,))]
+        for r in rows:
+            try:
+                tk = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": r["symbol"]}, signed=False)
+                cur = float(tk.get("lastPrice") or 0)
+                if not cur or not r["price"]:
+                    continue
+                ret = (cur / float(r["price"]) - 1) * 100
+                age = (now - float(r["ts"])) / 60
+                sets = []
+                for col, mins in (("r5", 5), ("r15", 15), ("r30", 30), ("r60", 60)):
+                    if r[col] is None and age >= mins:
+                        sets.append((col, round(ret, 3)))
+                if sets:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE shadow_reversal SET " + ",".join(f"{c}=?" for c, _ in sets)
+                            + " WHERE id=?", [v for _, v in sets] + [r["id"]])
+            except Exception:  # noqa: BLE001
+                continue
+
     def _ctx_allows(self, symbol: str, side: str, cards: dict[str, Any]) -> tuple[bool, str]:
         card = (cards or {}).get(symbol) or {}
         if card.get("veto"):
-            return False, f"上下文否决（事件：{','.join(card.get('event_flags') or []) or '事件风险'}）"
+            ev = int(card.get("event") or 0)
+            aligned = (ev < 0 and side == "SHORT") or (ev > 0 and side == "LONG")
+            if not aligned:
+                return False, f"上下文否决（事件：{','.join(card.get('event_flags') or []) or '事件风险'}）"
         bias = int(card.get("bias") or 0)
         if bias and ((bias > 0) != (side == "LONG")):
             return False, f"上下文偏好{'多' if bias > 0 else '空'}，与信号方向冲突"
@@ -793,6 +1073,7 @@ class ExtraMixin:
         return self._gw("GET", "/fapi/v1/klines",
                         {"symbol": symbol, "interval": interval, "limit": limit}, signed=False)
 
+    @staticmethod
     def _ema(values: list[float], period: int) -> float:
         k = 2 / (period + 1)
         out = values[0]
@@ -803,6 +1084,8 @@ class ExtraMixin:
     def intraday_candidates(self, account: dict[str, Any]) -> list[dict[str, Any]]:
         equity = float(account.get("totalMarginBalance") or 0) or 0.0
         notional = equity * self.POSITION_MULT if hasattr(self, "POSITION_MULT") else equity * 5
+        # 兼容：模块级常量未必挂在实例上，缺失时用默认值，避免整条链路静默失败
+        vol_min = getattr(self, "VOLUME_MIN", None) or 100_000_000.0
         filters = self._contract_filters()
         cards = self.context_cards()["cards"]
         out: list[dict[str, Any]] = []
@@ -810,12 +1093,30 @@ class ExtraMixin:
             rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM symbols WHERE enabled=1 ORDER BY sector,symbol"
             )]
+        # 并发预取：ticker 与 15m K 线先并行拉一遍，随后的循环直接命中缓存
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            def _pre(sym: str) -> None:
+                try:
+                    self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": sym}, signed=False)
+                    self._klines(sym)
+                except Exception:  # noqa: BLE001
+                    pass
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="intraday") as pool:
+                list(pool.map(_pre, [r["symbol"] for r in rows]))
+        except Exception:  # noqa: BLE001
+            pass
         for row in rows:
             symbol = row["symbol"]
             try:
                 ticker = self._gw("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol}, signed=False)
                 volume = float(ticker.get("quoteVolume") or 0)
-                if volume < self.VOLUME_MIN:
+                # 薄盘分级：这些标的允许以 1500 万成交额入场（数量减半、只允许 1 只）
+                thin_min = 15_000_000.0
+                if symbol in {"RKLBUSDT"}:
+                    if volume < thin_min:
+                        continue
+                elif volume < vol_min:
                     continue
                 ks = self._klines(symbol)
                 closes = [float(k[4]) for k in ks]
@@ -830,6 +1131,14 @@ class ExtraMixin:
                 fund_side = "SHORT" if funding >= 30 else ("LONG" if funding <= -30 else None)
                 side = fund_side or trend
                 if not side:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "INSERT INTO signals(ts,symbol,sector,basis_pct,funding_apr,quote_volume,"
+                            "bias,side,triggered,skip_reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (time.time(), symbol, row["sector"], None, funding, volume,
+                             int(row.get("bias") or 0), "", 0,
+                             f"intraday:无信号（现价{'<' if last < fast else '>'}EMA9、"
+                             f"EMA9{'<' if fast < slow else '>'}EMA21、费率{funding:+.0f}%）"))
                     continue
                 reason = "资金费率" if fund_side else "趋势"
                 tp_pct = float(row.get("tp_pct") or 2.0)
@@ -851,7 +1160,7 @@ class ExtraMixin:
                     "signal_id": signal_id, "symbol": symbol, "sector": row["sector"], "side": side,
                     "entry": entry, "qty": qty, "tp": tp, "sl": sl, "tp_pct": tp_pct, "sl_pct": sl_pct,
                     "basis": 0.0, "vol": volume, "funding": funding, "reason": reason,
-                    "ctx": cards.get(symbol, {}),
+                    "signal_kind": "intraday", "ctx": cards.get(symbol, {}),
                 })
             except Exception as exc:  # noqa: BLE001
                 out.append({"symbol": symbol, "error": str(exc)[:200]})
